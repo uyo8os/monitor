@@ -3,14 +3,24 @@
 //! The history charts, whose scans are not, read through a second connection.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, TryLockError};
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Datelike, Local, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, TimeZone, Utc};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tokio::runtime::RuntimeFlavor;
 use tracing::{info, warn};
+
+use crate::recurring::Recurring;
+use crate::zone::Zone;
+
+/// The SQLite error code anywhere in `e`'s chain, to tell kinds of failure
+/// apart by.
+pub fn error_code(e: &anyhow::Error) -> Option<rusqlite::ErrorCode> {
+    e.chain().find_map(|cause| cause.downcast_ref::<rusqlite::Error>()?.sqlite_error_code())
+}
 
 /// A string an agent reported, cut down to what may be shown. Control
 /// characters break the panel's rows, and the characters markup is made of are
@@ -40,6 +50,11 @@ pub struct Db {
     // `api::HISTORY_SLOTS` deep; a pool if that wait becomes visible.
     reader: Option<Mutex<Connection>>,
     conn: Mutex<Connection>,
+    /// Set when the reports' batch was rolled back; see [`Db::batch_lost`].
+    lost: AtomicBool,
+    /// Commits of the reports' batch failing one after another; see
+    /// [`Db::settle`].
+    failing: Recurring,
 }
 
 const SCHEMA: &str = r#"
@@ -74,8 +89,17 @@ CREATE TABLE IF NOT EXISTS node (
   expires_at    TEXT,
   remark        TEXT    NOT NULL DEFAULT '',
   traffic_limit INTEGER NOT NULL DEFAULT 0,
+  -- How the provider counts a GB: 1024 (GiB) or 1000. Bytes are stored as
+  -- bytes either way; this decides only how the allowance is entered and how
+  -- this node's traffic is written out.
+  traffic_base  INTEGER NOT NULL DEFAULT 1024,
   traffic_mode  TEXT    NOT NULL DEFAULT 'sum',
   traffic_reset_day INTEGER NOT NULL DEFAULT 1,
+  -- When on the reset day the allowance resets, in seconds from midnight, and
+  -- the provider's IANA zone that day and the expiry date are counted in. Empty
+  -- follows the hub's zone.
+  traffic_reset_time INTEGER NOT NULL DEFAULT 0,
+  billing_timezone TEXT NOT NULL DEFAULT '',
   hostname TEXT NOT NULL DEFAULT '', os TEXT NOT NULL DEFAULT '',
   kernel   TEXT NOT NULL DEFAULT '', arch TEXT NOT NULL DEFAULT '',
   virt     TEXT NOT NULL DEFAULT '', cpu_name TEXT NOT NULL DEFAULT '',
@@ -285,7 +309,7 @@ CREATE TABLE IF NOT EXISTS session (
 /// cannot: `open` runs `SCHEMA` before migrating, and on an older file the
 /// column is not there yet. `an_upgraded_release_matches_a_fresh_database`
 /// holds every migration to these rules, starting from v1.0.0's schema.
-const SCHEMA_VERSION: i64 = 15;
+const SCHEMA_VERSION: i64 = 16;
 
 /// Adds a column older databases lack. A duplicate column indicates the
 /// migration has already run; every other error must propagate.
@@ -462,7 +486,7 @@ fn migrate_to_13(conn: &Connection) -> Result<()> {
     add_column(conn, "node", "ip_other TEXT NOT NULL DEFAULT ''")
 }
 
-fn migrate_to_14(conn: &Connection) -> Result<()> {
+fn create_load_tables(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         r#"-- Resource alert rules are separate from connection lifecycle notifications.
 CREATE TABLE IF NOT EXISTS load_rule (
@@ -518,6 +542,15 @@ CREATE INDEX IF NOT EXISTS idx_load_alert_active ON load_alert_state(alert_activ
     Ok(())
 }
 
+fn migrate_to_14(conn: &Connection) -> Result<()> {
+    add_column(conn, "node", "traffic_reset_time INTEGER NOT NULL DEFAULT 0")?;
+    add_column(conn, "node", "billing_timezone TEXT NOT NULL DEFAULT ''")
+}
+
+fn migrate_to_15(conn: &Connection) -> Result<()> {
+    add_column(conn, "node", "traffic_base INTEGER NOT NULL DEFAULT 1024")
+}
+
 /// Brings a database already in service up to `SCHEMA_VERSION` and stamps it.
 /// `from` is its current version, so a fresh file passes `SCHEMA_VERSION` and
 /// receives only the stamp.
@@ -570,10 +603,12 @@ fn migrate(conn: &Connection, from: i64) -> Result<()> {
     if from < 13 {
         migrate_to_13(&tx)?;
     }
-    if from < 14 {
+    // Versions 14 and 15 were used independently by both branches. Replay
+    // both sets of idempotent changes, including when upgrading a backup.
+    if from < 16 {
         migrate_to_14(&tx)?;
-    }
-    if from < 15 {
+        migrate_to_15(&tx)?;
+        create_load_tables(&tx)?;
         tx.execute_batch(crate::subscription::SCHEMA)?;
     }
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
@@ -640,11 +675,21 @@ pub struct Node {
     /// Monthly allowance in bytes; 0 means unmetered.
     #[serde(default)]
     pub traffic_limit: i64,
+    /// Bytes in the provider's KB: 1000 or 1024. Read back as 1024 unless 1000.
+    #[serde(default = "binary")]
+    pub traffic_base: u32,
     /// How the allowance is counted: sum, max, up or down.
     #[serde(default = "sum")]
     pub traffic_mode: String,
     #[serde(default = "one")]
     pub traffic_reset_day: u32,
+    /// Seconds from midnight on the reset day, in `billing_timezone`.
+    #[serde(default)]
+    pub traffic_reset_time: u32,
+    /// The provider's IANA zone, which the reset and the expiry date follow.
+    /// Empty follows the hub's.
+    #[serde(default)]
+    pub billing_timezone: String,
     #[serde(default)]
     pub hostname: String,
     #[serde(default)]
@@ -733,8 +778,11 @@ pub struct NodePatch {
     pub remark: Option<String>,
     pub public_remark: Option<String>,
     pub traffic_limit: Option<i64>,
+    pub traffic_base: Option<u32>,
     pub traffic_mode: Option<String>,
     pub traffic_reset_day: Option<u32>,
+    pub traffic_reset_time: Option<u32>,
+    pub billing_timezone: Option<String>,
     pub notify: Option<bool>,
     pub country_pin: Option<String>,
     pub ipv4_pin: Option<String>,
@@ -765,6 +813,9 @@ fn sum() -> String {
 fn one() -> u32 {
     1
 }
+fn binary() -> u32 {
+    1024
+}
 
 #[derive(Serialize, Debug, Clone, Default, PartialEq)]
 pub struct Traffic {
@@ -775,6 +826,10 @@ pub struct Traffic {
     pub month_start: String,
     pub day_rx: i64,
     pub day_tx: i64,
+    /// Unix seconds at which the next billing period starts, as of the reading
+    /// just booked; zero where nothing computed it. See `agent_ws::file`.
+    #[serde(skip)]
+    pub next_reset: i64,
 }
 
 impl Traffic {
@@ -1211,6 +1266,35 @@ impl Tally {
     }
 }
 
+/// The longest the reports' writes wait for their commit; see `Db::batched`.
+pub const BATCH: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The writer, holding the reports' open batch; see [`Db::batched`].
+struct Batch<'a> {
+    conn: MutexGuard<'a, Connection>,
+    lost: &'a AtomicBool,
+}
+
+impl std::ops::Deref for Batch<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        &self.conn
+    }
+}
+
+/// A statement that fails on a full disk or an I/O error can take the whole
+/// batch with it, including bookings that already returned. Nothing else ends
+/// the batch while this is held, so a connection back in autocommit means it
+/// was rolled back.
+impl Drop for Batch<'_> {
+    fn drop(&mut self) {
+        if self.conn.is_autocommit() {
+            self.lost.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
 /// Locks `mutex`, and when it is taken, waits with this thread's share of the
 /// runtime handed to another.
 ///
@@ -1243,6 +1327,14 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     }
 }
 
+/// Closing a connection rolls back its open transaction: the batch is committed
+/// first.
+impl Drop for Db {
+    fn drop(&mut self) {
+        self.commit_batch();
+    }
+}
+
 impl Db {
     pub fn open(path: &str) -> Result<Self> {
         let conn = Connection::open(path)?;
@@ -1269,11 +1361,88 @@ impl Db {
             file if file.is_empty() => None,
             file => Some(Mutex::new(read_only(&file)?)),
         };
-        Ok(Self { reader, conn: Mutex::new(conn) })
+        Ok(Self {
+            reader,
+            conn: Mutex::new(conn),
+            lost: AtomicBool::new(false),
+            failing: Recurring::new("committing the reports' writes"),
+        })
     }
 
+    /// The writer, with the reports' batch committed first: a transaction of
+    /// its own cannot begin inside the batch, and what it reads or replaces -- a
+    /// restore, a vacuum, an export -- must include it.
     pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
+        let conn = lock(&self.conn);
+        self.settle(&conn);
+        conn
+    }
+
+    /// The writer for what agents' reports write: the traffic booking, the
+    /// minute's history row, `last_seen` and probe results. These join one open
+    /// transaction, committed by [`Db::commit_batch`] every [`BATCH`] or by the
+    /// next use of [`Db::conn`], rather than each committing on its own.
+    ///
+    /// Every node writes three rows a minute, each a commit that appends whole
+    /// pages to the WAL: at 300 nodes reporting each second, 15 commits a second
+    /// writing 76.6 KiB/s to disk, against 5.2 KiB/s batched. A hub stopped
+    /// without warning loses the open batch, up to one [`BATCH`] of writes, on
+    /// top of the minute a held reading already risks (`agent_ws::file`); the
+    /// traffic totals stay as they were, since an uncommitted booking leaves the
+    /// baseline the next one subtracts from. A batch rolled back while the hub
+    /// runs is reported by [`Db::batch_lost`], so the held readings it booked
+    /// are booked again.
+    ///
+    /// Begun IMMEDIATE, taking the write lock at once. A deferred batch whose
+    /// first statement reads holds only that snapshot, and a write from another
+    /// process meanwhile -- `--reset-password` against a running hub -- would
+    /// fail every write in the batch until its commit.
+    fn batched(&self) -> Result<Batch<'_>> {
+        let conn = lock(&self.conn);
+        // Also true after a batch was rolled back: the next write opens a new one.
+        if conn.is_autocommit() {
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+        }
+        Ok(Batch { conn, lost: &self.lost })
+    }
+
+    /// The writer with the reports' batch left open, for reads on the reports'
+    /// own path: through [`Db::conn`] they would commit it at their own rate.
+    fn current(&self) -> MutexGuard<'_, Connection> {
         lock(&self.conn)
+    }
+
+    /// Commits the reports' open batch, if any; see [`Db::batched`].
+    pub fn commit_batch(&self) {
+        self.settle(&lock(&self.conn));
+    }
+
+    /// Commits the open batch, if any. One that fails to commit is rolled back
+    /// rather than left open, where every later write would join a transaction
+    /// that cannot commit.
+    ///
+    /// A full disk fails every batch until it is cleared, and is logged as a
+    /// [`Recurring`] failure rather than once each [`BATCH`].
+    fn settle(&self, conn: &Connection) {
+        if conn.is_autocommit() {
+            return;
+        }
+        match conn.execute_batch("COMMIT") {
+            Ok(()) => {
+                self.failing.succeeded();
+            }
+            Err(e) => {
+                self.failing.failed(e.sqlite_error_code(), &e);
+                let _ = conn.execute_batch("ROLLBACK");
+                self.lost.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// Whether a batch was rolled back since the last call: the bookings in it
+    /// returned, but none of them is stored.
+    pub fn batch_lost(&self) -> bool {
+        self.lost.swap(false, Ordering::SeqCst)
     }
 
     /// The connection the history charts read through: the read-only one, or
@@ -1296,6 +1465,12 @@ impl Db {
     fn reader(&self) -> MutexGuard<'_, Connection> {
         let Some(reader) = &self.reader else { return self.conn() };
         let reader = reader.lock().unwrap_or_else(|e| e.into_inner());
+        // The open batch is invisible to this connection until committed. Not
+        // waited for: behind a vacuum or a restore the chart would wait out the
+        // writer, for rows at most one `BATCH` newer.
+        if let Ok(conn) = self.conn.try_lock() {
+            self.settle(&conn);
+        }
         if bytes_of(&format!("{}-wal", reader.path().unwrap_or_default())) > 4 << 20 {
             let conn = self.conn();
             let _ = conn.busy_timeout(std::time::Duration::ZERO);
@@ -1309,6 +1484,11 @@ impl Db {
 
     pub fn get(&self, key: &str) -> Option<String> {
         self.lookup(key).ok().flatten()
+    }
+
+    /// The zone the hub dates "today", the digest and its alerts in.
+    pub fn hub_zone(&self) -> Zone {
+        Zone::hub(self.get("timezone").as_deref())
     }
 
     /// As [`Db::get`], with a failed read kept apart from an absent key, for a
@@ -1364,7 +1544,7 @@ impl Db {
 
     pub fn nodes(&self) -> Result<Vec<Node>> {
         let conn = self.conn();
-        let mut stmt = conn.prepare("SELECT * FROM node ORDER BY sort, id")?;
+        let mut stmt = conn.prepare_cached(&format!("SELECT {NODE_COLUMNS} FROM node ORDER BY sort, id"))?;
         let rows = stmt.query_map([], |r| Ok(row_to_node(r)))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -1372,7 +1552,8 @@ impl Db {
     pub fn node(&self, id: i64) -> Result<Option<Node>> {
         Ok(self
             .conn()
-            .query_row("SELECT * FROM node WHERE id = ?1", [id], |r| Ok(row_to_node(r)))
+            .prepare_cached(&format!("SELECT {NODE_COLUMNS} FROM node WHERE id = ?1"))?
+            .query_row([id], |r| Ok(row_to_node(r)))
             .optional()?)
     }
 
@@ -1392,8 +1573,9 @@ impl Db {
             // placed first.
             "INSERT INTO node (id, name, token, sort, public, price, currency, billing_cycle,
                                expires_at, remark, traffic_limit, traffic_mode, traffic_reset_day, created_at,
-                               group_name)
-             VALUES (?14,?1,?2,(SELECT COALESCE(MIN(sort),1)-1 FROM node),?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                               group_name, traffic_reset_time, billing_timezone, traffic_base)
+             VALUES (?14,?1,?2,(SELECT COALESCE(MIN(sort),1)-1 FROM node),?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,
+                     ?15,?16,?17)",
             params![
                 n.name,
                 token,
@@ -1408,7 +1590,10 @@ impl Db {
                 n.traffic_reset_day,
                 Utc::now().timestamp(),
                 "",
-                id
+                id,
+                n.traffic_reset_time,
+                n.billing_timezone,
+                n.traffic_base
             ],
         )?;
         // Created in a group, it joins that group's rows as a node moved into it
@@ -1444,7 +1629,7 @@ impl Db {
     /// connected with. A capacity absent from `metrics` keeps its stored value.
     pub fn touch_seen(&self, id: i64, ts: i64, metrics: &serde_json::Value) -> Result<()> {
         let n = |k: &str| metrics.get(k).and_then(serde_json::Value::as_i64);
-        self.conn()
+        self.batched()?
             .prepare_cached(
                 "UPDATE node SET last_seen=?2, mem_total=COALESCE(?3,mem_total),
                                  swap_total=COALESCE(?4,swap_total), disk_total=COALESCE(?5,disk_total)
@@ -1480,7 +1665,10 @@ impl Db {
                                  notify=COALESCE(?13,notify), country_pin=COALESCE(?14,country_pin),
                                  ipv4_pin=COALESCE(?15,ipv4_pin), ipv6_pin=COALESCE(?16,ipv6_pin),
                                  group_name=COALESCE(?17,group_name),
-                                 public_remark=COALESCE(?18,public_remark)
+                                 public_remark=COALESCE(?18,public_remark),
+                                 traffic_reset_time=COALESCE(?19,traffic_reset_time),
+                                 billing_timezone=COALESCE(?20,billing_timezone),
+                                 traffic_base=COALESCE(?21,traffic_base)
                  WHERE id=?1",
             )?;
             for id in ids {
@@ -1502,7 +1690,10 @@ impl Db {
                     n.ipv4_pin,
                     n.ipv6_pin,
                     n.group,
-                    n.public_remark
+                    n.public_remark,
+                    n.traffic_reset_time,
+                    n.billing_timezone,
+                    n.traffic_base
                 ])?;
                 // Dropping the transaction uncommitted rolls back the nodes
                 // already updated.
@@ -1667,13 +1858,12 @@ impl Db {
     /// Whether the node still lacks a country for `source`: false once a lookup
     /// has landed, or once the node has moved to another address.
     pub fn country_owed(&self, id: i64, source: &str) -> Result<bool> {
+        // Asked with every heartbeat of a node whose country no lookup has
+        // answered, so cached, and on the batch rather than committing it.
         let owed = self
-            .conn()
-            .query_row(
-                "SELECT country = '' FROM node WHERE id=?1 AND country_ip=?2",
-                params![id, source],
-                |r| r.get(0),
-            )
+            .current()
+            .prepare_cached("SELECT country = '' FROM node WHERE id=?1 AND country_ip=?2")?
+            .query_row(params![id, source], |r| r.get(0))
             .optional()?;
         Ok(owed.unwrap_or(false))
     }
@@ -1700,16 +1890,18 @@ impl Db {
     /// offline since before a boundary still holds the previous period's bytes on
     /// disk. This is the only reader, so the rule lives in one place.
     pub fn all_traffic(&self) -> HashMap<i64, Traffic> {
+        let hub = self.hub_zone();
         let conn = self.conn();
         let Ok(mut stmt) = conn.prepare_cached(
             "SELECT t.node_id, t.total_rx, t.total_tx, t.month_rx, t.month_tx, t.month_start,
-                    t.day_rx, t.day_tx, t.day_start, n.traffic_reset_day
+                    t.day_rx, t.day_tx, t.day_start, n.traffic_reset_day, n.traffic_reset_time,
+                    n.billing_timezone
                  FROM traffic t JOIN node n ON n.id = t.node_id",
         ) else {
             return HashMap::new();
         };
-        let today = Local::now().date_naive();
-        let day = today.to_string();
+        let now = Utc::now();
+        let day = hub.date(now).to_string();
         let rows = stmt.query_map([], |r| {
             // Zero rather than absent: a theme drawing a meter requires a
             // number.
@@ -1720,7 +1912,8 @@ impl Db {
                     (0, 0)
                 }
             };
-            let period = period_start(today, r.get(9)?).to_string();
+            let billing = Zone::billing(&r.get::<_, String>(11)?, &hub);
+            let period = period_start(billing_date(now, r.get(10)?, &billing), r.get(9)?).to_string();
             let (month_rx, month_tx) = current(r.get(5)?, &period, r.get(3)?, r.get(4)?);
             let (day_rx, day_tx) = current(r.get(8)?, &day, r.get(6)?, r.get(7)?);
             Ok((
@@ -1733,6 +1926,7 @@ impl Db {
                     month_start: period,
                     day_rx,
                     day_tx,
+                    next_reset: 0,
                 },
             ))
         });
@@ -1763,6 +1957,7 @@ impl Db {
                         month_start: r.get(4)?,
                         day_rx: r.get(5)?,
                         day_tx: r.get(6)?,
+                        next_reset: 0,
                     })
                 },
             )
@@ -1780,9 +1975,10 @@ impl Db {
     /// billing period. A reading held back over midnight is booked after it, and
     /// still belongs to the day it arrived in.
     ///
-    /// The billing reset day is read here rather than passed in: it is one join
-    /// from a row this already reads, and fetching it separately would cost every
-    /// booking a second acquisition of the single write connection.
+    /// The node's reset and billing zone, and the hub's zone, are read here
+    /// rather than passed in: they are one join from a row this already reads,
+    /// and fetching them separately would cost every booking a second
+    /// acquisition of the single write connection.
     ///
     /// `booted` is when the machine started, by the hub's clock: the arrival
     /// less the reported uptime.
@@ -1791,10 +1987,11 @@ impl Db {
         node_id: i64,
         boot_id: &str,
         (rx, tx): (i64, i64),
-        at: DateTime<Local>,
+        at: DateTime<impl TimeZone>,
         booted: Option<i64>,
     ) -> Result<Traffic> {
-        let conn = self.conn();
+        let at = at.with_timezone(&Utc);
+        let conn = self.batched()?;
         let (
             prev_boot,
             last_rx,
@@ -1809,10 +2006,15 @@ impl Db {
             day_start,
             reset_day,
             last_seen,
+            reset_time,
+            billing,
+            hub,
         ) = conn
             .prepare_cached(
                 "SELECT t.boot_id, t.last_rx, t.last_tx, t.total_rx, t.total_tx, t.month_rx, t.month_tx,
-                    t.month_start, t.day_rx, t.day_tx, t.day_start, n.traffic_reset_day, n.last_seen
+                    t.month_start, t.day_rx, t.day_tx, t.day_start, n.traffic_reset_day, n.last_seen,
+                    n.traffic_reset_time, n.billing_timezone,
+                    (SELECT value FROM setting WHERE key='timezone')
                  FROM traffic t JOIN node n ON n.id = t.node_id WHERE t.node_id=?1",
             )?
             .query_row([node_id], |r| {
@@ -1830,8 +2032,13 @@ impl Db {
                     r.get::<_, String>(10)?,
                     r.get::<_, u32>(11)?,
                     r.get::<_, i64>(12)?,
+                    r.get::<_, u32>(13)?,
+                    r.get::<_, String>(14)?,
+                    r.get::<_, Option<String>>(15)?,
                 ))
             })?;
+        let hub = Zone::hub(hub.as_deref());
+        let billing = Zone::billing(&billing, &hub);
 
         // Only bytes this hub observed a counter climb through are booked.
         // Without a baseline under this exact boot there is nothing to subtract
@@ -1890,9 +2097,8 @@ impl Db {
         day_rx = day_rx.saturating_add(d_rx);
         day_tx = day_tx.saturating_add(d_tx);
 
-        // Both boundaries are calendar dates -- the day a provider resets an
-        // allowance, the day a person means by "today" -- so both follow the
-        // hub's local timezone rather than UTC.
+        // Both boundaries are calendar dates, each on its own calendar: the
+        // month on the provider's (`billing_date`), "today" on the hub's.
         //
         // Never dated before a period the row already carries. The panel stamps
         // the current period with a correction, which a reading held back from
@@ -1901,21 +2107,26 @@ impl Db {
         // still takes effect. A stamp later than today came from a clock since
         // stepped back and is not honoured: it would hold both counters in that
         // period, which the read side answers as zero, until the date caught up.
-        let (date, today) = (at.date_naive(), Local::now().date_naive());
-        let dated = |stored: &str| {
+        let now = Utc::now();
+        let dated = |stored: &str, date: NaiveDate, today: NaiveDate| {
             stored
                 .parse::<NaiveDate>()
                 .ok()
                 .filter(|stamp| *stamp <= today)
                 .map_or(date, |stamp| stamp.max(date))
         };
-        let period = period_start(dated(&month_start), reset_day).to_string();
+        let billed = dated(
+            &month_start,
+            billing_date(at, reset_time, &billing),
+            billing_date(now, reset_time, &billing),
+        );
+        let period = period_start(billed, reset_day).to_string();
         if month_start != period {
             // A new billing period restarts the month counter but not the total.
             month_rx = d_rx;
             month_tx = d_tx;
         }
-        let day = dated(&day_start).to_string();
+        let day = dated(&day_start, hub.date(at), hub.date(now)).to_string();
         if day_start != day {
             day_rx = d_rx;
             day_tx = d_tx;
@@ -1929,7 +2140,16 @@ impl Db {
         .execute(params![
             node_id, boot_id, rx, tx, total_rx, total_tx, month_rx, month_tx, period, day_rx, day_tx, day
         ])?;
-        Ok(Traffic { total_rx, total_tx, month_rx, month_tx, month_start: period, day_rx, day_tx })
+        Ok(Traffic {
+            total_rx,
+            total_tx,
+            month_rx,
+            month_tx,
+            month_start: period,
+            day_rx,
+            day_tx,
+            next_reset: next_reset(at, reset_day, reset_time, &billing).timestamp(),
+        })
     }
 
     /// Allows the panel to correct a total, for example after moving a node to
@@ -1942,14 +2162,20 @@ impl Db {
     ///
     /// False when no node has this id.
     pub fn set_traffic(&self, node_id: i64, p: &TrafficPatch) -> Result<bool> {
+        let hub = self.hub_zone();
         let conn = self.conn();
-        let Some(reset_day): Option<u32> = conn
-            .query_row("SELECT traffic_reset_day FROM node WHERE id=?1", [node_id], |r| r.get(0))
+        let Some((reset_day, reset_time, billing)): Option<(u32, u32, String)> = conn
+            .query_row(
+                "SELECT traffic_reset_day, traffic_reset_time, billing_timezone FROM node WHERE id=?1",
+                [node_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
             .optional()?
         else {
             return Ok(false);
         };
-        let period = period_start(Local::now().date_naive(), reset_day).to_string();
+        let billing = Zone::billing(&billing, &hub);
+        let period = period_start(billing_date(Utc::now(), reset_time, &billing), reset_day).to_string();
         conn.execute(
             "UPDATE traffic SET total_rx=COALESCE(?2,total_rx), total_tx=COALESCE(?3,total_tx),
                  month_rx=COALESCE(?4,CASE WHEN month_start=?6 THEN month_rx ELSE 0 END),
@@ -1965,7 +2191,7 @@ impl Db {
     pub fn insert_metric(&self, node_id: i64, ts: i64, m: &serde_json::Value) -> Result<()> {
         let f = |k: &str| m.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
         let n = |k: &str| m.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
-        self.conn()
+        self.batched()?
             .prepare_cached(
                 "INSERT OR REPLACE INTO metric
                (node_id, ts, cpu, mem_used, swap_used, disk_used, net_rx, net_tx, tcp, udp, procs,
@@ -3074,19 +3300,15 @@ impl Db {
     /// The chart's `task_id IN (assignments)` filter hides both afterwards, but
     /// does not prevent the write or its storage.
     pub fn insert_pings(&self, node_id: i64, results: &[(i64, i64, i64)]) -> Result<()> {
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        {
-            let mut insert = tx.prepare_cached(
-                "INSERT OR REPLACE INTO ping_record (node_id, task_id, ts, latency)
-                 SELECT ?1, ?2, ?3, ?4
-                 WHERE EXISTS (SELECT 1 FROM ping_node WHERE task_id = ?2 AND node_id = ?1)",
-            )?;
-            for (task_id, ts, latency) in results {
-                insert.execute(params![node_id, task_id, ts, latency])?;
-            }
+        let conn = self.batched()?;
+        let mut insert = conn.prepare_cached(
+            "INSERT OR REPLACE INTO ping_record (node_id, task_id, ts, latency)
+             SELECT ?1, ?2, ?3, ?4
+             WHERE EXISTS (SELECT 1 FROM ping_node WHERE task_id = ?2 AND node_id = ?1)",
+        )?;
+        for (task_id, ts, latency) in results {
+            insert.execute(params![node_id, task_id, ts, latency])?;
         }
-        tx.commit()?;
         Ok(())
     }
 
@@ -3590,78 +3812,211 @@ fn put_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// The columns [`row_to_node`] reads, in the order it reads them. Selected by
+/// name and read by position: a lookup by name compares against every column of
+/// the row in turn, case-insensitively, which measured 42,000 instructions per
+/// node row and 6% of all the hub executed with 30 nodes reporting each second.
+/// Every read of the node list -- the public page, the live push, each sweep --
+/// maps all rows.
+const NODE_COLUMNS: &str = "id, name, public, sort, price, currency, billing_cycle, expires_at, remark, \
+     public_remark, traffic_limit, traffic_base, traffic_mode, traffic_reset_day, traffic_reset_time, billing_timezone, hostname, os, kernel, arch, virt, cpu_name, \
+     cpu_cores, mem_total, swap_total, disk_total, agent_version, ip, ip_other, ipv4, ipv6, country, country_pin, \
+     group_name, ipv4_pin, ipv6_pin, last_seen, notify, down_since, token";
+
 fn row_to_node(r: &rusqlite::Row<'_>) -> Node {
-    let s = |i: &str| r.get::<_, String>(i).unwrap_or_default();
-    let n = |i: &str| r.get::<_, i64>(i).unwrap_or(0);
-    Node {
-        id: n("id"),
-        name: s("name"),
-        public: r.get::<_, bool>("public").unwrap_or(true),
-        sort: n("sort"),
-        price: r.get::<_, f64>("price").unwrap_or(0.0),
-        currency: s("currency"),
-        billing_cycle: s("billing_cycle"),
-        expires_at: r.get::<_, Option<String>>("expires_at").unwrap_or(None),
-        remark: s("remark"),
-        public_remark: s("public_remark"),
-        traffic_limit: n("traffic_limit"),
-        traffic_mode: s("traffic_mode"),
-        traffic_reset_day: n("traffic_reset_day") as u32,
-        hostname: s("hostname"),
-        os: s("os"),
-        kernel: s("kernel"),
-        arch: s("arch"),
-        virt: s("virt"),
-        cpu_name: s("cpu_name"),
-        cpu_cores: n("cpu_cores"),
-        mem_total: n("mem_total"),
-        swap_total: n("swap_total"),
-        disk_total: n("disk_total"),
-        agent_version: s("agent_version"),
-        ip: s("ip"),
-        ip_other: s("ip_other"),
-        ipv4: s("ipv4"),
-        ipv6: s("ipv6"),
-        country: s("country"),
-        country_pin: s("country_pin"),
-        group: s("group_name"),
-        ipv4_pin: s("ipv4_pin"),
-        ipv6_pin: s("ipv6_pin"),
-        last_seen: n("last_seen"),
-        notify: n("notify") != 0,
-        down_since: n("down_since"),
-        token: s("token"),
+    // A struct expression evaluates its fields in the order written, which is
+    // the order of NODE_COLUMNS.
+    let next = std::cell::Cell::new(0);
+    let col = || next.replace(next.get() + 1);
+    let s = || r.get::<_, String>(col()).unwrap_or_default();
+    let n = || r.get::<_, i64>(col()).unwrap_or(0);
+    let node = Node {
+        id: n(),
+        name: s(),
+        public: r.get::<_, bool>(col()).unwrap_or(true),
+        sort: n(),
+        price: r.get::<_, f64>(col()).unwrap_or(0.0),
+        currency: s(),
+        billing_cycle: s(),
+        expires_at: r.get::<_, Option<String>>(col()).unwrap_or(None),
+        remark: s(),
+        public_remark: s(),
+        traffic_limit: n(),
+        // 1024 for anything but 1000, so no stored value divides by another.
+        traffic_base: if n() == 1000 { 1000 } else { 1024 },
+        traffic_mode: s(),
+        traffic_reset_day: n() as u32,
+        traffic_reset_time: n() as u32,
+        billing_timezone: s(),
+        hostname: s(),
+        os: s(),
+        kernel: s(),
+        arch: s(),
+        virt: s(),
+        cpu_name: s(),
+        cpu_cores: n(),
+        mem_total: n(),
+        swap_total: n(),
+        disk_total: n(),
+        agent_version: s(),
+        ip: s(),
+        ip_other: s(),
+        ipv4: s(),
+        ipv6: s(),
+        country: s(),
+        country_pin: s(),
+        group: s(),
+        ipv4_pin: s(),
+        ipv6_pin: s(),
+        last_seen: n(),
+        notify: n() != 0,
+        down_since: n(),
+        token: s(),
+    };
+    debug_assert_eq!(next.get(), r.as_ref().column_count(), "row_to_node reads every column of NODE_COLUMNS");
+    node
+}
+
+/// The date `at` counts under for billing: its date in `zone`, less a day
+/// before that day's reset time. `period_start` of it is the period `at` falls
+/// in, which turns over at the reset time on the reset day and at no other
+/// time. Compared as instants, so a reset time inside an hour daylight saving
+/// skips takes effect as the hour ends.
+pub fn billing_date(at: DateTime<Utc>, reset_time: u32, zone: &Zone) -> NaiveDate {
+    let date = zone.date(at);
+    let time = NaiveTime::from_num_seconds_from_midnight_opt(reset_time, 0).unwrap_or(NaiveTime::MIN);
+    if at < zone.instant(date.and_time(time)) {
+        date.pred_opt().unwrap_or(date)
+    } else {
+        date
     }
+}
+
+/// The instant the billing period after the one `at` falls in begins.
+pub fn next_reset(at: DateTime<Utc>, reset_day: u32, reset_time: u32, zone: &Zone) -> DateTime<Utc> {
+    let period = period_start(billing_date(at, reset_time, zone), reset_day);
+    let (y, m) =
+        if period.month() == 12 { (period.year() + 1, 1) } else { (period.year(), period.month() + 1) };
+    let time = NaiveTime::from_num_seconds_from_midnight_opt(reset_time, 0).unwrap_or(NaiveTime::MIN);
+    zone.instant(reset_in(y, m, reset_day).and_time(time))
+}
+
+/// The reset day in month `m` of year `y`, held to the month's last day.
+fn reset_in(y: i32, m: u32, reset_day: u32) -> NaiveDate {
+    let last = NaiveDate::from_ymd_opt(if m == 12 { y + 1 } else { y }, if m == 12 { 1 } else { m + 1 }, 1)
+        .and_then(|first| first.pred_opt())
+        .expect("the first of the next month follows a valid date")
+        .day();
+    NaiveDate::from_ymd_opt(y, m, reset_day.clamp(1, 31).min(last))
+        .expect("a day clamped to the month's last")
 }
 
 /// Start of the billing period containing `today`, given a reset day of month.
 /// A reset day past the end of a short month lands on that month's last day.
 pub fn period_start(today: NaiveDate, reset_day: u32) -> NaiveDate {
-    let day = reset_day.clamp(1, 31);
-    let clamped = |y: i32, m: u32| {
-        let last =
-            NaiveDate::from_ymd_opt(if m == 12 { y + 1 } else { y }, if m == 12 { 1 } else { m + 1 }, 1)
-                .and_then(|first| first.pred_opt())
-                .expect("the first of the next month follows a valid date")
-                .day();
-        NaiveDate::from_ymd_opt(y, m, day.min(last)).expect("a day clamped to the month's last")
-    };
-    let this = clamped(today.year(), today.month());
+    let this = reset_in(today.year(), today.month(), reset_day);
     if today >= this {
         this
     } else if today.month() == 1 {
-        clamped(today.year() - 1, 12)
+        reset_in(today.year() - 1, 12, reset_day)
     } else {
-        clamped(today.year(), today.month() - 1)
+        reset_in(today.year(), today.month() - 1, reset_day)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Local;
 
     fn db() -> Db {
         Db::open(":memory:").unwrap()
+    }
+
+    #[test]
+    fn a_node_row_maps_each_column_to_its_own_field() {
+        let db = db();
+        let id = db.create_node(&Node { name: "n".into(), ..Default::default() }, "t").unwrap();
+        let cols: Vec<&str> = NODE_COLUMNS.split(',').map(str::trim).collect();
+        let at = |c: &str| 100 + cols.iter().position(|x| *x == c).unwrap() as i64;
+        {
+            let conn = db.conn();
+            let numeric: Vec<String> = conn
+                .prepare("SELECT name FROM pragma_table_info('node') WHERE type IN ('INTEGER', 'REAL')")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            for &c in cols.iter().filter(|c| !["id", "public", "notify", "traffic_base"].contains(*c)) {
+                let sql = format!("UPDATE node SET {c} = ?1 WHERE id = ?2");
+                if numeric.iter().any(|x| x == c) {
+                    conn.execute(&sql, rusqlite::params![at(c), id]).unwrap();
+                } else {
+                    conn.execute(&sql, rusqlite::params![c, id]).unwrap();
+                }
+            }
+            // The one value other than the default that it reads back as itself.
+            conn.execute("UPDATE node SET public = 0, notify = 1, traffic_base = 1000 WHERE id = ?1", [id])
+                .unwrap();
+        }
+        let n = db.node(id).unwrap().unwrap();
+        let text = [
+            (&n.name, "name"),
+            (&n.currency, "currency"),
+            (&n.billing_cycle, "billing_cycle"),
+            (&n.remark, "remark"),
+            (&n.public_remark, "public_remark"),
+            (&n.traffic_mode, "traffic_mode"),
+            (&n.billing_timezone, "billing_timezone"),
+            (&n.hostname, "hostname"),
+            (&n.os, "os"),
+            (&n.kernel, "kernel"),
+            (&n.arch, "arch"),
+            (&n.virt, "virt"),
+            (&n.cpu_name, "cpu_name"),
+            (&n.agent_version, "agent_version"),
+            (&n.ip, "ip"),
+            (&n.ip_other, "ip_other"),
+            (&n.ipv4, "ipv4"),
+            (&n.ipv6, "ipv6"),
+            (&n.country, "country"),
+            (&n.country_pin, "country_pin"),
+            (&n.group, "group_name"),
+            (&n.ipv4_pin, "ipv4_pin"),
+            (&n.ipv6_pin, "ipv6_pin"),
+            (&n.token, "token"),
+        ];
+        let mut checked: Vec<&str> = text.iter().map(|t| t.1).collect();
+        for (got, want) in text {
+            assert_eq!(got, want);
+        }
+        let numbers = [
+            (n.sort, "sort"),
+            (n.price as i64, "price"),
+            (n.traffic_limit, "traffic_limit"),
+            (i64::from(n.traffic_reset_day), "traffic_reset_day"),
+            (i64::from(n.traffic_reset_time), "traffic_reset_time"),
+            (n.cpu_cores, "cpu_cores"),
+            (n.mem_total, "mem_total"),
+            (n.swap_total, "swap_total"),
+            (n.disk_total, "disk_total"),
+            (n.last_seen, "last_seen"),
+            (n.down_since, "down_since"),
+        ];
+        checked.extend(numbers.iter().map(|t| t.1));
+        for (got, want) in numbers {
+            assert_eq!(got, at(want), "{want}");
+        }
+        checked.extend(["id", "public", "notify", "expires_at", "traffic_base"]);
+        checked.sort_unstable();
+        let mut all = cols.clone();
+        all.sort_unstable();
+        assert_eq!(checked, all, "every column of NODE_COLUMNS is checked");
+        assert_eq!(
+            (n.id, n.public, n.notify, n.expires_at.as_deref(), n.traffic_base),
+            (id, false, true, Some("expires_at"), 1000)
+        );
     }
 
     #[test]
@@ -3797,6 +4152,81 @@ mod tests {
         assert_eq!(names[&task.to_string()], "probe");
     }
 
+    /// A write committed from another process -- `--reset-password` against a
+    /// running hub -- is waited for, and the batch's writes go on.
+    #[test]
+    fn a_write_from_another_process_does_not_fail_the_batch() {
+        let scratch = Scratch::new();
+        let db = Db::open(&scratch.0).unwrap();
+        let id = db.create_node(&Node { name: "n".into(), ..Default::default() }, "token").unwrap();
+        db.accumulate(id, "boot", (100, 0), Local::now(), None).unwrap();
+        db.commit_batch();
+        let other = Connection::open(&scratch.0).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        put_setting(&other, "x", "1").unwrap();
+        let commit = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            other.execute_batch("COMMIT").unwrap();
+        });
+        db.accumulate(id, "boot", (200, 0), Local::now(), None).unwrap();
+        commit.join().unwrap();
+        db.touch_seen(id, 1, &serde_json::json!({})).unwrap();
+        db.insert_metric(id, 60, &serde_json::json!({"cpu": 1.0})).unwrap();
+    }
+
+    /// The reports' writes share one commit: until it, only the writer sees
+    /// them, and a hub closing commits what is open rather than rolling it back.
+    #[test]
+    fn reports_writes_are_committed_together() {
+        let scratch = Scratch::new();
+        let db = Db::open(&scratch.0).unwrap();
+        let id = db.create_node(&Node { name: "n".into(), ..Default::default() }, "token").unwrap();
+        let rows =
+            |c: &Connection| c.query_row("SELECT count(*) FROM metric", [], |r| r.get::<_, i64>(0)).unwrap();
+        db.insert_metric(id, 60, &serde_json::json!({"cpu": 1.0})).unwrap();
+        db.accumulate(id, "boot", (100, 0), Local::now(), None).unwrap();
+        let other = read_only(&scratch.0).unwrap();
+        assert_eq!(rows(&other), 0, "not yet committed");
+        assert_eq!(rows(&db.current()), 1, "the writer reads its own batch");
+        db.commit_batch();
+        assert_eq!(rows(&other), 1);
+        db.insert_metric(id, 120, &serde_json::json!({"cpu": 1.0})).unwrap();
+        drop(db);
+        assert_eq!(rows(&read_only(&scratch.0).unwrap()), 2, "closing commits the open batch");
+    }
+
+    /// A batch that fails to commit is rolled back, every time the failure
+    /// repeats, and the first batch after it clears commits as usual.
+    #[test]
+    fn a_batch_that_fails_to_commit_is_rolled_back_and_the_next_one_commits() {
+        let scratch = Scratch::new();
+        let db = Db::open(&scratch.0).unwrap();
+        let id = db.create_node(&Node { name: "n".into(), ..Default::default() }, "token").unwrap();
+        let rows =
+            |c: &Connection| c.query_row("SELECT count(*) FROM metric", [], |r| r.get::<_, i64>(0)).unwrap();
+        for (n, ts) in (1..).zip([60, 120]) {
+            db.insert_metric(id, ts, &serde_json::json!({"cpu": 1.0})).unwrap();
+            // A deferred foreign key is checked at COMMIT, so the commit itself
+            // fails, as it does on a full disk, rather than the statement.
+            db.current()
+                .execute_batch(&format!(
+                    "PRAGMA defer_foreign_keys = ON; UPDATE metric SET node_id = {} WHERE ts = {ts}",
+                    id + 1
+                ))
+                .unwrap();
+            db.commit_batch();
+            assert_eq!(db.failing.failures(), n, "the failure is recorded");
+            assert!(db.batch_lost(), "the batch is rolled back");
+            assert!(db.current().is_autocommit(), "and not left open");
+        }
+        assert_eq!(rows(&read_only(&scratch.0).unwrap()), 0);
+
+        db.insert_metric(id, 180, &serde_json::json!({"cpu": 1.0})).unwrap();
+        db.commit_batch();
+        assert!(!db.batch_lost());
+        assert_eq!(rows(&read_only(&scratch.0).unwrap()), 1);
+    }
+
     /// Chart reads kept back to back leave no commit an idle reader to
     /// checkpoint past, so the reader checkpoints for them and the WAL stays
     /// bounded however long they continue. Without that, these writes would
@@ -3849,6 +4279,53 @@ mod tests {
         db.metrics(id, Span::minutes(0, 60)).unwrap();
         drop(db);
         assert!(!std::path::Path::new(&format!("{}-wal", scratch.0)).exists());
+    }
+
+    #[test]
+    fn both_version_15_schemas_upgrade_and_restore() {
+        for upstream in [false, true] {
+            let file = Scratch::new();
+            let backup = Scratch::new();
+            let old = Db::open(&file.0).unwrap();
+            node(&old, 1);
+            let ddl = if upstream {
+                "DROP TABLE subscription_reminder;
+                 DROP TABLE subscription_renewal;
+                 DROP TABLE subscription;
+                 DROP TABLE load_alert_state;
+                 DROP TABLE load_rule_node;
+                 DROP TABLE load_rule;
+                 UPDATE node SET traffic_base=1000, billing_timezone='Asia/Tokyo', traffic_reset_time=123;"
+            } else {
+                "ALTER TABLE node DROP COLUMN traffic_base;
+                 ALTER TABLE node DROP COLUMN billing_timezone;
+                 ALTER TABLE node DROP COLUMN traffic_reset_time;
+                 INSERT INTO subscription(id, position, plan) VALUES (1, 0, '{}');
+                 INSERT INTO load_rule(id, name, metric, threshold, ratio, interval_minutes, created_at, updated_at)
+                 VALUES (1, 'cpu', 'cpu', 80, 50, 10, 1, 1);"
+            };
+            old.conn().execute_batch(ddl).unwrap();
+            old.conn().execute_batch("PRAGMA user_version=15").unwrap();
+            drop(old);
+            std::fs::copy(&file.0, &backup.0).unwrap();
+            let db = Db::open(&file.0).unwrap();
+            for restore in [false, true] {
+                if restore {
+                    db.check_backup(&backup.0).unwrap();
+                    db.restore_from(&backup.0).unwrap();
+                }
+                let nodes = db.nodes().unwrap();
+                let n = &nodes[0];
+                assert_eq!(n.traffic_base, if upstream { 1000 } else { 1024 });
+                assert_eq!(n.billing_timezone, if upstream { "Asia/Tokyo" } else { "" });
+                assert_eq!(n.traffic_reset_time, if upstream { 123 } else { 0 });
+                for table in ["subscription", "load_rule"] {
+                    let sql = format!("SELECT count(*) FROM {table}");
+                    let count: i64 = db.conn().query_row(&sql, [], |r| r.get(0)).unwrap();
+                    assert_eq!(count, i64::from(!upstream));
+                }
+            }
+        }
     }
 
     /// Backup and restore are the two operations that can lose every row in the
@@ -4362,6 +4839,81 @@ mod tests {
         // Day 31 in February clamps to the 28th; 2028 is a leap year.
         assert_eq!(period_start(d(2026, 2, 28), 31), d(2026, 2, 28));
         assert_eq!(period_start(d(2028, 2, 29), 31), d(2028, 2, 29));
+    }
+
+    fn utc(s: &str) -> DateTime<Utc> {
+        chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").unwrap().and_utc()
+    }
+
+    /// A provider in Los Angeles resetting on the 15th at 08:30:17: the period
+    /// turns at that instant and no other, through daylight saving and a short
+    /// month.
+    #[test]
+    fn a_billing_period_turns_at_the_reset_time_in_the_providers_zone() {
+        let la = Zone::parse("America/Los_Angeles").unwrap();
+        let period = |at: &str, day, time| period_start(billing_date(utc(at), time, &la), day).to_string();
+        let time = 8 * 3_600 + 30 * 60 + 17;
+        // 08:30:17 PST is 16:30:17 UTC; under PDT in July, 15:30:17.
+        assert_eq!(period("2026-01-15 16:30:16", 15, time), "2025-12-15");
+        assert_eq!(period("2026-01-15 16:30:17", 15, time), "2026-01-15");
+        assert_eq!(period("2026-07-15 15:30:16", 15, time), "2026-06-15");
+        assert_eq!(period("2026-07-15 15:30:17", 15, time), "2026-07-15");
+        // 02:30 on the day 02:00-03:00 is skipped: 03:00 PDT, 10:00 UTC.
+        assert_eq!(period("2026-03-08 09:59:59", 8, 9_000), "2026-02-08");
+        assert_eq!(period("2026-03-08 10:00:00", 8, 9_000), "2026-03-08");
+        // Day 31 in February: the 28th, at the reset time.
+        assert_eq!(period("2026-02-28 16:30:16", 31, time), "2026-01-31");
+        assert_eq!(period("2026-02-28 16:30:17", 31, time), "2026-02-28");
+        assert_eq!(next_reset(utc("2026-01-20 00:00:00"), 15, time, &la), utc("2026-02-15 16:30:17"));
+        assert_eq!(next_reset(utc("2026-12-20 00:00:00"), 15, time, &la), utc("2027-01-15 16:30:17"));
+        // Unset, the reset is midnight in the hub's zone.
+        let hub = Zone::parse("Asia/Shanghai").unwrap();
+        assert_eq!(
+            period_start(billing_date(utc("2026-03-31 15:59:59"), 0, &hub), 1).to_string(),
+            "2026-03-01"
+        );
+        assert_eq!(
+            period_start(billing_date(utc("2026-03-31 16:00:00"), 0, &hub), 1).to_string(),
+            "2026-04-01"
+        );
+    }
+
+    /// The month follows the node's billing zone and the day the hub's zone,
+    /// both read at booking.
+    #[test]
+    fn a_reading_is_dated_on_the_providers_calendar_and_the_hubs() {
+        let db = db();
+        db.set("timezone", "Asia/Shanghai").unwrap();
+        let id = node(&db, 1);
+        let book = |rx, at| db.accumulate(id, "b", (rx, 0), utc(at), None).unwrap();
+        book(0, "2026-03-31 15:59:00");
+        let t = book(100, "2026-03-31 15:59:59");
+        assert_eq!((t.month_start.as_str(), t.month_rx, t.day_rx), ("2026-03-01", 100, 100));
+        let t = book(150, "2026-03-31 16:00:00");
+        assert_eq!(
+            (t.month_start.as_str(), t.month_rx, t.day_rx),
+            ("2026-04-01", 50, 50),
+            "Shanghai's midnight"
+        );
+
+        let patch = NodePatch {
+            traffic_reset_day: Some(15),
+            traffic_reset_time: Some(8 * 3_600),
+            billing_timezone: Some("America/Los_Angeles".into()),
+            ..Default::default()
+        };
+        assert!(db.update_nodes(&[id], &patch).unwrap());
+        // 08:00 PDT on 15 April is 15:00 UTC, 23:00 in Shanghai.
+        let t = book(200, "2026-04-15 14:59:59");
+        assert_eq!(
+            (t.month_start.as_str(), t.month_rx),
+            ("2026-03-15", 50),
+            "the changed reset day restarts the month"
+        );
+        let t = book(260, "2026-04-15 15:00:00");
+        assert_eq!((t.month_start.as_str(), t.month_rx), ("2026-04-15", 60), "the provider's reset");
+        assert_eq!(t.day_rx, 110, "still the same day in Shanghai");
+        assert_eq!(t.next_reset, utc("2026-05-15 15:00:00").timestamp());
     }
 
     #[test]

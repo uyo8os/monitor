@@ -6,7 +6,7 @@ use axum::extract::{rejection::JsonRejection, Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use chrono::{Datelike, Days, Local, Months, NaiveDate};
+use chrono::{Datelike, Days, Months, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -274,7 +274,7 @@ pub async fn list(_: Admin, State(app): State<Shared>) -> Response {
     respond(move || {
         Ok(json!({
             "items": app.db.subscriptions()?,
-            "today": Local::now().date_naive(),
+            "today": app.db.hub_zone().date(Utc::now()),
             "notifications_configured": crate::notify::has_channels(&app),
         }))
     })
@@ -288,7 +288,7 @@ pub async fn create(
 ) -> Response {
     let Ok(Json(plan)) = body else { return bad_body() };
     respond(move || {
-        let plan = plan.normalize(Local::now().date_naive())?;
+        let plan = plan.normalize(app.db.hub_zone().date(Utc::now()))?;
         Ok(json!({"id":app.db.create_subscription(&plan)?}))
     })
     .await
@@ -302,7 +302,7 @@ pub async fn edit(
 ) -> Response {
     let Ok(Json(input)) = body else { return bad_body() };
     respond(move || {
-        let plan = input.plan.normalize(Local::now().date_naive())?;
+        let plan = input.plan.normalize(app.db.hub_zone().date(Utc::now()))?;
         app.db.edit_subscription(Target { id, revision: input.revision }, &plan)?;
         Ok(json!({"ok":true}))
     })
@@ -358,7 +358,7 @@ pub async fn renew(
 async fn renew_response(app: Shared, body: Result<Json<Renewal>, JsonRejection>, apply: bool) -> Response {
     let Ok(Json(input)) = body else { return bad_body() };
     respond(move || {
-        let today = Local::now().date_naive();
+        let today = app.db.hub_zone().date(Utc::now());
         Ok(json!({"items": app.db.renew_subscriptions(input, today, apply)?}))
     })
     .await

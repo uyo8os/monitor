@@ -2,6 +2,7 @@
 //! notifications. A single long-lived connection on which either end may speak
 //! first, with self-describing frames readable via curl or a browser console.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,9 +14,10 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use chrono::{DateTime, Local};
-use serde::Deserialize;
-use serde_json::json;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+use serde_json::{json, Number};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
@@ -57,12 +59,12 @@ static SESSION: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Clone, Copy)]
 pub struct Arrival {
     pub tick: Instant,
-    pub at: DateTime<Local>,
+    pub at: DateTime<Utc>,
 }
 
 impl Arrival {
     pub fn now() -> Self {
-        Self { tick: Instant::now(), at: Local::now() }
+        Self { tick: Instant::now(), at: Utc::now() }
     }
 
     fn minute(&self) -> i64 {
@@ -84,8 +86,8 @@ pub struct Agent {
     /// Asks the session to resend the node's probe list; see [`push_ping_tasks`].
     /// Closed, it ends the session.
     pub tx: mpsc::Sender<()>,
-    /// The latest report, or `Null` between connecting and the first one.
-    pub metrics: serde_json::Value,
+    /// The latest report, or `None` between connecting and the first one.
+    pub metrics: Option<Report>,
     pub last_seen: i64,
     /// The wall-clock minute this session last wrote a history row for, or the
     /// one it opened in. A row is written when a report arrives past it.
@@ -106,11 +108,16 @@ pub struct Agent {
 }
 
 impl Agent {
+    /// The latest report as JSON, `Null` before the first one.
+    pub fn metrics_json(&self) -> serde_json::Value {
+        self.metrics.as_ref().map_or(serde_json::Value::Null, |m| json!(m))
+    }
+
     pub fn new(session: u64, tx: mpsc::Sender<()>) -> Self {
         Self {
             session,
             tx,
-            metrics: serde_json::Value::Null,
+            metrics: None,
             last_seen: 0,
             last_minute: None,
             mark: None,
@@ -171,6 +178,177 @@ const MEAN_INT: [&str; 6] = ["mem_used", "swap_used", "disk_used", "tcp", "udp",
 const PEAK_FLOAT: [(&str, &str); 1] = [("cpu", "cpu_max")];
 const PEAK_INT: [(&str, &str); 2] = [("net_rx", "net_rx_max"), ("net_tx", "net_tx_max")];
 
+/// Declares [`Report`] with one optional field per name, so that the struct and
+/// [`Report::numbers`] cannot list different figures.
+macro_rules! report {
+    ($($number:ident),* $(,)?) => {
+        /// One report, read into the fields the hub uses rather than into a
+        /// generic tree: at 300 nodes reporting each second, building a `Value`
+        /// cost 28% of the hub's instructions and looking keys up in it another
+        /// 14% (callgrind, 2026-11-25). Fields the hub does not know are skipped.
+        ///
+        /// Each figure keeps the agent's own `Number`, so [`report`] judges what
+        /// was sent: a counter beyond `i64`, a fraction or a negative value is
+        /// no reading rather than a different one. A field left out is `None`;
+        /// one sent as `null` fails the parse like any other malformed figure.
+        /// `iface` alone is read by [`iface_text`].
+        #[derive(Debug, Default, Clone, PartialEq, Deserialize, Serialize)]
+        pub struct Report {
+            #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+            boot_id: Option<serde_json::Value>,
+            #[serde(default, deserialize_with = "iface_text", skip_serializing_if = "Option::is_none")]
+            iface: Option<String>,
+            #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+            load: Option<[Number; 3]>,
+            $(
+                #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+                $number: Option<Number>,
+            )*
+        }
+
+        impl Report {
+            /// Every plain figure under its key.
+            fn numbers(&self) -> [(&'static str, &Option<Number>); [$(stringify!($number)),*].len()] {
+                [$((stringify!($number), &self.$number)),*]
+            }
+
+            /// The plain figure under `key`, if the report carried it.
+            pub(crate) fn figure(&self, key: &str) -> Option<&Number> {
+                match key {
+                    $(stringify!($number) => self.$number.as_ref(),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+report!(
+    uptime,
+    cpu,
+    mem_total,
+    mem_used,
+    swap_total,
+    swap_used,
+    disk_total,
+    disk_used,
+    net_rx_total,
+    net_tx_total,
+    net_rx,
+    net_tx,
+    tcp,
+    udp,
+    procs,
+);
+
+/// Hands a key's value, `null` included, to the field's own type. `Option`'s
+/// impl would read `null` as absent, and a figure sent as `null` would pass
+/// as one left out.
+fn present<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
+}
+
+/// The longest `iface` kept, in bytes. It goes out with every admin frame,
+/// so like the text of a hello it is bounded; sixty full-length interface
+/// names, each with its `-` and comma, fit.
+const IFACE_MAX: usize = 1024;
+
+/// Keeps a string of up to [`IFACE_MAX`] bytes and reads any other value,
+/// `null` included, as left out. The panel splits `iface` as text, and a
+/// number or an object there would break the page. Refusing the value instead
+/// would cost the report's figures, and in [`Report::sticky_of`] the new
+/// `boot_id` sent beside it.
+fn iface_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::String(s) if s.len() <= IFACE_MAX => Some(s),
+        _ => None,
+    })
+}
+
+impl Report {
+    /// Reads a report's parameters. Only an object is a report: serde would also
+    /// accept an array, taking its elements as the fields in declaration order.
+    fn parse(params: &str) -> Result<Report> {
+        anyhow::ensure!(params.trim_start().starts_with('{'), "report must be an object");
+        Ok(serde_json::from_str(params)?)
+    }
+
+    /// The [`STICKY`] fields alone, from parameters [`Report::parse`] refused
+    /// over some other field. The agent does not resend a sticky value while it
+    /// is unchanged, so one arriving in a refused report would otherwise be lost
+    /// for the rest of the connection: a new `boot_id` among them, and the next
+    /// reports would be filled with the old epoch.
+    fn sticky_of(params: &str) -> Option<Report> {
+        #[derive(Deserialize)]
+        struct Sticky {
+            #[serde(default, deserialize_with = "present")]
+            boot_id: Option<serde_json::Value>,
+            #[serde(default, deserialize_with = "iface_text")]
+            iface: Option<String>,
+            #[serde(default, deserialize_with = "present")]
+            mem_total: Option<Number>,
+            #[serde(default, deserialize_with = "present")]
+            swap_total: Option<Number>,
+            #[serde(default, deserialize_with = "present")]
+            disk_total: Option<Number>,
+        }
+        if !params.trim_start().starts_with('{') {
+            return None;
+        }
+        let s: Sticky = serde_json::from_str(params).ok()?;
+        Some(Report {
+            boot_id: s.boot_id,
+            iface: s.iface,
+            mem_total: s.mem_total,
+            swap_total: s.swap_total,
+            disk_total: s.disk_total,
+            ..Report::default()
+        })
+    }
+
+    /// The load averages, if the report carried them.
+    pub(crate) fn load(&self) -> Option<&[Number; 3]> {
+        self.load.as_ref()
+    }
+
+    /// The `--iface` the agent runs with, if the report carried it.
+    pub(crate) fn iface(&self) -> Option<&str> {
+        self.iface.as_deref()
+    }
+
+    /// Whether the report carries `key` in a usable form, for [`check_contract`].
+    /// An empty `boot_id` counts as left out.
+    fn carries(&self, key: &str) -> bool {
+        match key {
+            "boot_id" => self.boot_id.as_ref().is_some_and(|v| !v.is_null() && *v != ""),
+            "iface" => self.iface.is_some(),
+            "load" => self.load.is_some(),
+            _ => self.figure(key).is_some(),
+        }
+    }
+
+    /// Fills each [`STICKY`] field this report leaves out from `held`, and
+    /// records in `held` the ones it carries.
+    fn fill_sticky(&mut self, held: &mut Report) {
+        fn one<T: Clone + PartialEq>(field: &mut Option<T>, held: &mut Option<T>) {
+            match (&*field, &*held) {
+                (Some(value), _) if held.as_ref() != Some(value) => *held = Some(value.clone()),
+                (None, Some(value)) => *field = Some(value.clone()),
+                _ => {}
+            }
+        }
+        one(&mut self.boot_id, &mut held.boot_id);
+        one(&mut self.iface, &mut held.iface);
+        one(&mut self.mem_total, &mut held.mem_total);
+        one(&mut self.swap_total, &mut held.swap_total);
+        one(&mut self.disk_total, &mut held.disk_total);
+    }
+}
+
 /// Running sums for the minute in progress, one slot per averaged field, and
 /// the highest of each peak figure.
 #[derive(Debug, Default)]
@@ -181,12 +359,13 @@ struct Minute {
 }
 
 impl Minute {
-    fn add(&mut self, metrics: &serde_json::Value) {
+    fn add(&mut self, metrics: &Report) {
+        let figure = |key: &str| metrics.figure(key).and_then(Number::as_f64).unwrap_or(0.0);
         for (slot, key) in MEAN_FLOAT.iter().chain(&MEAN_INT).enumerate() {
-            self.sums[slot] += metrics.get(key).and_then(|v| v.as_f64()).unwrap_or(0.0);
+            self.sums[slot] += figure(key);
         }
         for (peak, (key, _)) in self.peaks.iter_mut().zip(PEAK_FLOAT.iter().chain(&PEAK_INT)) {
-            *peak = peak.max(metrics.get(key).and_then(|v| v.as_f64()).unwrap_or(0.0));
+            *peak = peak.max(figure(key));
         }
         self.reports += 1.0;
     }
@@ -258,6 +437,8 @@ struct Session {
     /// Probe results as `(task_id, ts, latency)`, filed a minute at a time
     /// because each commit writes at least one page.
     results: Vec<(i64, i64, i64)>,
+    /// The last value of each [`STICKY`] field this connection carried.
+    sticky: Report,
 }
 
 impl Session {
@@ -276,6 +457,15 @@ impl Session {
         } else {
             None
         }
+    }
+
+    /// Fills each [`STICKY`] field a report leaves out from the last value this
+    /// connection carried, and records the ones it carries. Called before the
+    /// spacing check and for a refused report too: a value in a dropped or
+    /// refused report is still the agent's latest, and the agent does not send it
+    /// again while it is unchanged.
+    fn fill_sticky(&mut self, report: &mut Report) {
+        report.fill_sticky(&mut self.sticky);
     }
 
     fn admit_result(&mut self, tick: Instant) -> bool {
@@ -321,11 +511,30 @@ impl Session {
     }
 }
 
+/// Report fields an agent may leave out while they are unchanged, which this
+/// hub then fills from the last value the connection carried, so that every
+/// step past `dispatch` reads whole reports. Each is a capacity or an identity
+/// that changes with a reboot, a resize or a reinstall: together 142 of a
+/// report's 471 bytes (measured).
+///
+/// Offered by [`capabilities_message`] at the start of each connection rather
+/// than assumed from a version: an agent leaves a field out only when the hub
+/// has named it, so an older hub, which names none, keeps receiving whole
+/// reports. Older agents ignore the frame.
+const STICKY: [&str; 5] = ["boot_id", "iface", "mem_total", "swap_total", "disk_total"];
+
+fn capabilities_message() -> String {
+    json!({"method": "capabilities", "params": {"sticky": STICKY}}).to_string()
+}
+
+/// A frame with its parameters left unparsed until the method says what they
+/// are: a report is read into a [`Report`], anything else into a `Value`.
 #[derive(Deserialize)]
-struct Rpc {
-    method: String,
-    #[serde(default)]
-    params: serde_json::Value,
+struct Rpc<'a> {
+    #[serde(borrow)]
+    method: Cow<'a, str>,
+    #[serde(borrow, default)]
+    params: Option<&'a RawValue>,
 }
 
 /// The node a request's bearer token belongs to, with the token, or the 401
@@ -422,7 +631,9 @@ async fn serve(app: Shared, node_id: i64, token: &str, ip: String, mut socket: W
         let mut owed: Option<String> = None;
         // Whether the last read of the probe list failed; see [`tasks_frame`].
         let mut tasks_failing = false;
-        // Sent before the first report arrives.
+        // Both sent before the first report arrives, which carries every field
+        // whatever the agent has learnt by then.
+        socket.send(Message::Text(capabilities_message().into())).await?;
         send_tasks(&app, node_id, &mut socket, &mut tasks_failing).await?;
 
         loop {
@@ -463,14 +674,11 @@ async fn serve(app: Shared, node_id: i64, token: &str, ip: String, mut socket: W
                 inbound = socket.recv() => {
                     last_frame = Instant::now();
                     match inbound {
-                    // A frame can wait on the single database connection, which a
-                    // restore or vacuum can hold for seconds. Without this, agents
-                    // would park every worker thread on that lock and starve the rest
-                    // of the runtime -- the panel, the public page, the shutdown
-                    // signal.
+                    // Handled on this worker. The steps that can wait on the
+                    // database enter `blocking` themselves; see there.
                     Some(Ok(Message::Text(text))) => {
                         let arrival = Arrival::now();
-                        match tokio::task::block_in_place(|| dispatch(&app, node_id, &ip, &text, &mut session, arrival)) {
+                        match dispatch(&app, node_id, &ip, &text, &mut session, arrival) {
                             Ok(Some(source)) => {
                                 locate(app.clone(), node_id, source.clone());
                                 owed = Some(source);
@@ -556,10 +764,22 @@ fn close(app: &App, node_id: i64, ended: Option<&Agent>, session: &mut Session) 
     let Some(agent) = ended else { return };
     book_held(app, Some(node_id));
     if agent.last_seen > 0 {
-        if let Err(e) = app.db.touch_seen(node_id, agent.last_seen, &agent.metrics) {
+        if let Err(e) = app.db.touch_seen(node_id, agent.last_seen, &agent.metrics_json()) {
             warn!("node {node_id}: recording when it was last seen failed: {e:#}");
         }
     }
+}
+
+/// Runs a frame's database work. The single connection can be held for
+/// seconds by a restore or a vacuum; waiting for it inside `block_in_place`
+/// hands this worker's other tasks to another thread, where waiting outside it
+/// would stall them -- the panel, the public page, the shutdown signal. Only
+/// the frames that write pay for the handoff, about one a minute per node:
+/// wrapping every frame would cost about 12% of the hub's CPU at 300 nodes
+/// reporting each second (4.02% of a core against 3.50%) and would keep the
+/// hub at 154 threads against 7.
+fn blocking<R>(f: impl FnOnce() -> R) -> R {
+    tokio::task::block_in_place(f)
 }
 
 /// Handles one inbound frame and returns the address a country lookup is now
@@ -574,30 +794,51 @@ fn dispatch(
     arrival: Arrival,
 ) -> Result<Option<String>> {
     let rpc: Rpc = serde_json::from_str(text)?;
+    let params = rpc.params.map_or("null", RawValue::get);
+    let value = || serde_json::from_str::<serde_json::Value>(params);
+    // Parsed here and failed only in its own arm below, so that a malformed
+    // report is dropped for its spacing and still files the results before it.
+    let parsed = (rpc.method == "report").then(|| match Report::parse(params) {
+        Ok(mut report) => {
+            session.fill_sticky(&mut report);
+            Ok(report)
+        }
+        Err(e) => {
+            if let Some(mut sticky) = Report::sticky_of(params) {
+                session.fill_sticky(&mut sticky);
+            }
+            Err(e)
+        }
+    });
     // Results gathered in an earlier minute are filed on the next frame of any
     // kind: reports arrive every few seconds even where every probe runs once an
     // hour. A failure is logged rather than returned, which would discard the
     // frame that happened to trigger it.
     if session.results.first().is_some_and(|&(_, ts, _)| ts.div_euclid(60) != arrival.minute()) {
-        if let Err(e) = session.file_results(app, node_id) {
+        if let Err(e) = blocking(|| session.file_results(app, node_id)) {
             session.complain(node_id, format_args!("filing probe results failed: {e:#}"));
         }
     }
-    match rpc.method.as_str() {
+    match &*rpc.method {
         "hello" if !session.admit_hello(arrival.tick) => {
             debug!("node {node_id}: a hello within {HELLO_SPACING:?} of the last was held");
-            session.held_hello = Some(rpc.params);
+            session.held_hello = Some(value()?);
         }
         "hello" => {
             session.held_hello = None;
-            return save_facts(app, node_id, ip, &rpc.params);
+            let facts = value()?;
+            return blocking(|| save_facts(app, node_id, ip, &facts));
         }
         // Dropped quietly: two reports the network bunched are how an honest
         // agent trips this.
         "report" if !session.admit_report(arrival.tick) => {
             debug!("node {node_id}: a report within {REPORT_SPACING:?} of the last was dropped")
         }
-        "report" => report(app, node_id, rpc.params, arrival)?,
+        "report" => {
+            if let Some(parsed) = parsed {
+                report(app, node_id, parsed?, arrival)?;
+            }
+        }
         "ping.result" if !session.admit_result(arrival.tick) => session.complain(
             node_id,
             format_args!(
@@ -605,17 +846,20 @@ fn dispatch(
             ),
         ),
         "ping.result" => {
-            let task_id = rpc.params.get("task_id").and_then(|v| v.as_i64()).unwrap_or(0);
+            let params = value()?;
+            let task_id = params.get("task_id").and_then(|v| v.as_i64()).unwrap_or(0);
             // A missing reading is not a reading of -1: `close_bucket` counts
             // every negative latency as a lost packet, so defaulting here would
             // render a malformed frame as an outage. A report follows the same
             // rule for a counter it cannot read.
-            let latency = rpc.params.get("latency_ms").and_then(|v| v.as_i64());
+            let latency = params.get("latency_ms").and_then(|v| v.as_i64());
             if let (true, Some(latency)) = (task_id > 0, latency) {
                 session.results.push((task_id, arrival.at.timestamp(), latency));
             }
         }
-        other => debug!("node {node_id} sent unknown method {other}"),
+        // Quoted, so that a method name holding a line break cannot forge a
+        // log line.
+        other => debug!("node {node_id} sent unknown method {other:?}"),
     }
     Ok(None)
 }
@@ -732,7 +976,7 @@ fn country_code(body: &str) -> Option<String> {
     (cc.len() == 2 && cc.bytes().all(|b| b.is_ascii_alphabetic())).then(|| cc.to_ascii_uppercase())
 }
 
-/// Figures `api::node_view` fills into `metrics` from the traffic row. They never
+/// Figures `api::MetricsView` writes into `metrics` from the traffic row. They never
 /// arrive from an agent and are therefore not part of the contract one must meet.
 pub(crate) const INJECTED: [&str; 4] = ["total_rx", "total_tx", "month_rx", "month_tx"];
 
@@ -756,19 +1000,12 @@ fn report_fields() -> impl Iterator<Item = &'static str> {
         .chain(crate::api::PUBLIC_METRICS.iter().copied().filter(|k| !INJECTED.contains(k)))
 }
 
-/// Those carrying a plain number. `boot_id` is a string and `load` an array of
-/// three; each is checked separately.
-fn numeric_fields() -> impl Iterator<Item = &'static str> {
-    report_fields().filter(|k| !matches!(*k, "boot_id" | "load"))
-}
-
 /// Reports, once per connection, when a report omits fields the hub depends on.
 /// A version number cannot serve here: an agent that renames a field carries a
 /// higher version, not a lower one. An empty `boot_id` counts as omitted, since
 /// no reading can be taken without one.
-fn check_contract(node_id: i64, metrics: &serde_json::Value) {
-    let missing: Vec<&str> =
-        report_fields().filter(|k| metrics.get(k).is_none_or(|v| v.is_null() || *v == "")).collect();
+fn check_contract(node_id: i64, metrics: &Report) {
+    let missing: Vec<&str> = report_fields().filter(|k| !metrics.carries(k)).collect();
     if !missing.is_empty() {
         // scripts/e2e.sh fails on "reports without"; the two change together.
         warn!("node {node_id} reports without {missing:?}: this agent and this hub are out of step, and what depends on those fields -- traffic, charts, the default theme's live view -- will not show them");
@@ -787,6 +1024,9 @@ pub struct Reading {
     booted: Option<i64>,
     /// Whether this reading has been booked into the traffic row.
     booked: bool,
+    /// Unix seconds at which the node's next billing period starts, from the
+    /// last booking; `i64::MAX` before one.
+    reset: i64,
 }
 
 impl Reading {
@@ -815,6 +1055,9 @@ impl Reading {
 /// - a new minute: book the held reading, dated by its own arrival, so a byte
 ///   moved before midnight still counts toward that day; where it was already
 ///   booked (reports a minute or more apart) book this one;
+/// - the node's billing reset passed within the minute: book the held reading,
+///   as at a new minute. Day boundaries fall on whole minutes, but a reset time
+///   may be set to the second;
 /// - otherwise book nothing.
 ///
 /// Per node rather than per session, and booked under one lock. A session
@@ -826,30 +1069,49 @@ impl Reading {
 /// while another node's booking waits on the database. Per-node locks if a slow
 /// query ever holds reports up behind one.
 fn file(app: &App, node_id: i64, reading: Reading) -> Result<()> {
-    let book = |r: &Reading| app.db.accumulate(node_id, &r.epoch, r.counters, r.arrival.at, r.booted);
-    let mut held = app.readings.lock().unwrap_or_else(|e| e.into_inner());
+    let book = |r: &Reading| {
+        blocking(|| app.db.accumulate(node_id, &r.epoch, r.counters, r.arrival.at, r.booted))
+            .map(|t| t.next_reset)
+    };
+    let mut held = held(app);
     // Whether the held reading, then this one, is booked.
     let (book_last, book_this) = match held.get(&node_id) {
         None => (false, true),
         Some(last) if !last.continued_by(&reading) => (!last.booked, true),
         Some(last) if last.arrival.minute() != reading.arrival.minute() => (!last.booked, last.booked),
+        Some(last) if reading.arrival.at.timestamp() >= last.reset => (!last.booked, false),
         Some(_) => (false, false),
     };
+    let mut reset = held.get(&node_id).map_or(i64::MAX, |last| last.reset);
     if book_last {
-        book(&held[&node_id])?;
+        reset = book(&held[&node_id])?;
     }
     if book_this {
-        book(&reading)?;
+        reset = book(&reading)?;
     }
-    held.insert(node_id, Reading { booked: book_this, ..reading });
+    held.insert(node_id, Reading { booked: book_this, reset, ..reading });
     Ok(())
+}
+
+/// The held readings, locked. A booking holds this lock across a database call:
+/// a frame finding it taken waits as `db::lock` waits for the connection.
+///
+/// A booking that returned can still be undone by its batch failing to commit
+/// (`Db::batched`). All of them then count as unbooked: booking a reading
+/// already stored again adds nothing.
+fn held(app: &App) -> std::sync::MutexGuard<'_, HashMap<i64, Reading>> {
+    let mut held = crate::db::lock(&app.readings);
+    if app.db.batch_lost() {
+        held.values_mut().for_each(|r| r.booked = false);
+    }
+    held
 }
 
 /// Books held readings not yet booked: one node's as its session ends, every
 /// node's as the hub stops. Otherwise a node that reboots before reporting again
 /// takes the bytes since its last booking with it.
 pub fn book_held(app: &App, node: Option<i64>) {
-    let mut held = app.readings.lock().unwrap_or_else(|e| e.into_inner());
+    let mut held = held(app);
     for (id, reading) in held.iter_mut().filter(|(id, r)| !r.booked && node.is_none_or(|n| n == **id)) {
         match app.db.accumulate(*id, &reading.epoch, reading.counters, reading.arrival.at, reading.booted) {
             Ok(_) => reading.booked = true,
@@ -858,39 +1120,36 @@ pub fn book_held(app: &App, node: Option<i64>) {
     }
 }
 
-fn report(app: &App, node_id: i64, metrics: serde_json::Value, arrival: Arrival) -> Result<()> {
+fn report(app: &App, node_id: i64, metrics: Report, arrival: Arrival) -> Result<()> {
     // Missing fields remain compatible with older agents, while malformed values
     // must not become a live frame that can crash a browser. Counter validation
     // is separate: a missing or null kernel reading must not alter its
     // baseline.
-    let number = |v: &serde_json::Value| v.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0);
-    anyhow::ensure!(metrics.is_object(), "report must be an object");
-    for key in numeric_fields() {
-        anyhow::ensure!(metrics.get(key).is_none_or(number), "invalid report field {key}");
+    let number = |n: &Number| n.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0);
+    for (key, value) in metrics.numbers() {
+        anyhow::ensure!(value.as_ref().is_none_or(number), "invalid report field {key}");
     }
-    if let Some(load) = metrics.get("load") {
-        anyhow::ensure!(
-            load.as_array().is_some_and(|v| v.len() == 3 && v.iter().all(number)),
-            "invalid load"
-        );
+    if let Some(load) = &metrics.load {
+        anyhow::ensure!(load.iter().all(number), "invalid load");
     }
     // No reading is not a reading of zero: booking zero would align the
     // baseline to it and book the next report's lifetime counter as one delta.
     // Anything that is not a non-negative i64 is likewise no reading -- a u64
     // beyond the signed range, a float, or a negative value -- and so is a pair
     // without an epoch, which cannot say whether it continues the last one.
-    let counter = |k: &str| metrics.get(k).and_then(|v| v.as_i64()).filter(|n| *n >= 0);
+    let counter = |n: &Option<Number>| n.as_ref().and_then(Number::as_i64).filter(|n| *n >= 0);
     let reading = metrics
-        .get("boot_id")
+        .boot_id
+        .as_ref()
         .and_then(|v| v.as_str())
         .filter(|e| !e.is_empty())
-        .zip(counter("net_rx_total").zip(counter("net_tx_total")))
+        .zip(counter(&metrics.net_rx_total).zip(counter(&metrics.net_tx_total)))
         .map(|(epoch, counters)| {
             // The agent reports 0 where /proc/uptime cannot be read, which is
             // no boot time: taken as one, every epoch change would book.
-            let uptime = metrics.get("uptime").and_then(|v| v.as_i64()).filter(|up| *up > 0);
+            let uptime = counter(&metrics.uptime).filter(|up| *up > 0);
             let booted = uptime.map(|up| arrival.at.timestamp() - up);
-            Reading { epoch: epoch.to_owned(), counters, arrival, booted, booked: false }
+            Reading { epoch: epoch.to_owned(), counters, arrival, booted, booked: false, reset: i64::MAX }
         });
     let span = reading.as_ref().map(|r| (r.epoch.clone(), r.counters));
     if let Some(reading) = reading {
@@ -909,7 +1168,6 @@ fn report(app: &App, node_id: i64, metrics: serde_json::Value, arrival: Arrival)
     }
     // History holds one row per minute; the live view receives every report.
     let store = *entry.last_minute.get_or_insert(minute) != minute;
-    entry.metrics = metrics.clone();
     entry.last_seen = arrival.at.timestamp();
     entry.reports = Some(match entry.reports {
         Some((first, _, n)) => (first, arrival.tick, n + 1),
@@ -925,7 +1183,7 @@ fn report(app: &App, node_id: i64, metrics: serde_json::Value, arrival: Arrival)
     // Measured within one span only. At a break the row keeps the agent's own
     // reading, and the mark restarts from the new span.
     let row = store.then(|| {
-        let mut row = metrics.clone();
+        let mut row = json!(&metrics);
         entry.minute.write_into(&mut row);
         if let (Some((epoch, (rx, tx))), Some(mark), Some(obj)) = (&span, &entry.mark, row.as_object_mut()) {
             if mark.epoch == *epoch {
@@ -945,22 +1203,26 @@ fn report(app: &App, node_id: i64, metrics: serde_json::Value, arrival: Arrival)
             entry.mark = Some(Mark { tick: arrival.tick, epoch, counters });
         }
     }
+    // "Offline since" is read from this column, so a session ending before its
+    // first minute boundary must still leave a mark. The report itself moves
+    // into the live view: copying every report would account for 44% of the
+    // allocations on this path at 300 nodes reporting each second.
+    let seen = (row.is_some() || first).then(|| json!(&metrics));
+    entry.metrics = Some(metrics);
     drop(agents);
 
     if let Some(row) = &row {
-        app.db.insert_metric(node_id, minute * 60, row)?;
+        blocking(|| app.db.insert_metric(node_id, minute * 60, row))?;
     }
-    // "Offline since" is read from this column, so a session ending before its
-    // first minute boundary must still leave a mark.
-    if row.is_some() || first {
-        app.db.touch_seen(node_id, arrival.at.timestamp(), &metrics)?;
+    if let Some(seen) = &seen {
+        blocking(|| app.db.touch_seen(node_id, arrival.at.timestamp(), seen))?;
     }
     Ok(())
 }
 
 fn ping_tasks_message(app: &App, node_id: i64) -> Result<String> {
     let tasks = app.db.ping_tasks_for(node_id)?;
-    Ok(json!({"jsonrpc": "2.0", "method": "ping.tasks", "params": tasks}).to_string())
+    Ok(json!({"method": "ping.tasks", "params": tasks}).to_string())
 }
 
 /// The node's probe list as a frame, or `None` while it cannot be read, which
@@ -1020,10 +1282,10 @@ pub fn push_ping_tasks(app: &App, only: Option<i64>) {
 
 #[cfg(test)]
 mod tests {
-    use chrono::TimeZone;
+    use chrono::{Local, TimeZone};
 
     use super::*;
-    use crate::db::{Node, PingTask, Span};
+    use crate::db::{Node, NodePatch, PingTask, Span};
 
     fn app() -> App {
         App::for_test(Db::open(":memory:").unwrap())
@@ -1095,7 +1357,7 @@ mod tests {
         let base = Local.with_ymd_and_hms(2026, 1, 31, 23, 58, 0).unwrap();
         Arrival {
             tick: start + Duration::from_millis(ms),
-            at: base + chrono::Duration::milliseconds(ms as i64),
+            at: (base + chrono::Duration::milliseconds(ms as i64)).with_timezone(&Utc),
         }
     }
 
@@ -1106,6 +1368,12 @@ mod tests {
     /// One frame on `session`, `secs` into the test's clock.
     fn send(app: &App, id: i64, session: &mut Session, secs: u64, text: &str) -> Result<Option<String>> {
         dispatch(app, id, "ip", text, session, at(secs))
+    }
+
+    /// [`report`] given a report written as JSON, failing where `dispatch` would
+    /// on one that does not parse.
+    fn report_value(app: &App, id: i64, params: serde_json::Value, arrival: Arrival) -> Result<()> {
+        report(app, id, Report::parse(&params.to_string())?, arrival)
     }
 
     fn report_json(boot: &str, rx: i64, tx: i64) -> String {
@@ -1159,10 +1427,20 @@ mod tests {
         let (id, _held) = connect(&app);
         let mut session = Session::default();
         send(&app, id, &mut session, 0, &report_json("boot", 1_000, 500)).unwrap();
-        let good = app.agents.read().unwrap()[&id].metrics.clone();
-        for bad in [json!({"load":null}), json!({"load":[1,"bad",3]}), json!({"cpu":"bad"}), json!([])] {
-            assert!(report(&app, id, bad, at(30)).is_err());
-            assert_eq!(app.agents.read().unwrap()[&id].metrics, good);
+        let good = app.agents.read().unwrap()[&id].metrics_json();
+        for bad in [
+            json!({"load":null}),
+            json!({"load":[1,"bad",3]}),
+            json!({"load":[1,2]}),
+            json!({"load":[1,-2,3]}),
+            json!({"cpu":"bad"}),
+            json!({"cpu":null}),
+            json!({"cpu":-1}),
+            json!([]),
+            json!([null, "eth0"]),
+        ] {
+            assert!(report_value(&app, id, bad.clone(), at(30)).is_err(), "{bad}");
+            assert_eq!(app.agents.read().unwrap()[&id].metrics_json(), good);
         }
         send(&app, id, &mut session, 60, &report_json("boot", 2_000, 600)).unwrap();
         assert_eq!(total_rx(&app, id), 1_000);
@@ -1220,7 +1498,7 @@ mod tests {
         let minute = std::cell::Cell::new(0);
         let send = |boot: &str, rx: serde_json::Value| {
             minute.set(minute.get() + 1);
-            report(
+            report_value(
                 &app,
                 id,
                 json!({"boot_id": boot, "net_rx_total": rx, "net_tx_total": 0}),
@@ -1260,7 +1538,7 @@ mod tests {
         let app = app();
         let (id, _held) = connect(&app);
         let report_at =
-            |minute: u64, params: serde_json::Value| report(&app, id, params, at(minute * 60)).unwrap();
+            |minute: u64, params: serde_json::Value| report_value(&app, id, params, at(minute * 60)).unwrap();
         report_at(0, json!({"boot_id": "b", "net_rx_total": 1_000, "net_tx_total": 0}));
         report_at(1, json!({"net_rx_total": 50_000, "net_tx_total": 0}));
         report_at(2, json!({"boot_id": "", "net_rx_total": 60_000, "net_tx_total": 0}));
@@ -1287,11 +1565,14 @@ mod tests {
             assert!(!fields.contains(&injected), "{injected} is the hub's own, not part of the contract");
         }
         assert!(fields.contains(&"boot_id") && fields.contains(&"net_rx_total"));
-        // The numeric list is the same list minus the two that are not plain
-        // numbers, so neither can drift from the other.
-        let numeric: Vec<&str> = numeric_fields().collect();
-        assert_eq!(numeric.len(), fields.len() - 2);
-        assert!(!numeric.contains(&"load") && !numeric.contains(&"boot_id"));
+        // `Report` reads the same list: a field of the contract missing from it
+        // would be skipped as unknown and never reach the live view.
+        let mut numeric = Report::default().numbers().map(|(key, _)| key).to_vec();
+        let mut expected: Vec<&str> =
+            fields.into_iter().filter(|k| !matches!(*k, "boot_id" | "load")).collect();
+        numeric.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(numeric, expected);
     }
 
     /// A minute of reports a second apart: each moves the live view, history
@@ -1307,7 +1588,11 @@ mod tests {
             send(&app, id, &mut session, second, &report_json("boot-a", 1_000 + second as i64 * 100, 0))
                 .unwrap();
         }
-        assert_eq!(app.agents.read().unwrap()[&id].metrics["net_rx_total"], 6_900, "the live view follows");
+        assert_eq!(
+            app.agents.read().unwrap()[&id].metrics_json()["net_rx_total"],
+            6_900,
+            "the live view follows"
+        );
         assert_eq!(total_rx(&app, id), 0, "within the minute nothing past the baseline is booked");
         assert_eq!(
             app.db.node(id).unwrap().unwrap().last_seen,
@@ -1408,7 +1693,7 @@ mod tests {
         }
         // The live view still shows the instantaneous reading, which is its
         // purpose.
-        assert_eq!(app.agents.read().unwrap()[&id].metrics["net_rx"], 0);
+        assert_eq!(app.agents.read().unwrap()[&id].metrics_json()["net_rx"], 0);
     }
 
     /// A reconnect arrives mid-minute, and that minute's row already holds the
@@ -1442,16 +1727,24 @@ mod tests {
 
     /// Booking about once a minute must leave exactly what booking every report
     /// leaves -- the total, the month and the day -- across everything that
-    /// breaks a span: midnight on the first of the month, a reboot, a counter
-    /// that shrinks under an agent predating the epoch digest, and reports
-    /// minutes apart.
+    /// breaks a span: midnight on the first of the month, a billing reset 17 s
+    /// into a minute, a reboot, a counter that shrinks under an agent predating
+    /// the epoch digest, and reports minutes apart.
     ///
     /// Two nodes receive the same readings: one through `file`, the other booked
     /// on arrival.
     #[test]
     fn holding_readings_back_books_what_booking_every_one_would() {
+        for reset_time in [0, 17] {
+            holding_back_matches_booking_every_reading(reset_time);
+        }
+    }
+
+    fn holding_back_matches_booking_every_reading(reset_time: u32) {
         let app = app();
         let (held, every) = (node(&app), node(&app));
+        let patch = NodePatch { traffic_reset_time: Some(reset_time), ..Default::default() };
+        assert!(app.db.update_nodes(&[held, every], &patch).unwrap());
         let mut readings: Vec<(u64, &str, i64, i64)> = Vec::new();
         for second in 0..150 {
             let s = second as i64;
@@ -1477,7 +1770,14 @@ mod tests {
             file(
                 &app,
                 held,
-                Reading { epoch: epoch.into(), counters: (rx, tx), arrival, booted: None, booked: false },
+                Reading {
+                    epoch: epoch.into(),
+                    counters: (rx, tx),
+                    arrival,
+                    booted: None,
+                    booked: false,
+                    reset: i64::MAX,
+                },
             )
             .unwrap();
             app.db.accumulate(every, epoch, (rx, tx), arrival.at, None).unwrap();
@@ -1485,10 +1785,30 @@ mod tests {
         book_held(&app, Some(held));
 
         let (kept, booked) = (app.db.stored_traffic(held), app.db.stored_traffic(every));
-        assert_eq!(kept, booked);
+        assert_eq!(kept, booked, "reset at {reset_time} s");
         // The comparison is only as good as the boundary it spans.
-        assert_eq!(booked.month_start, "2026-02-01", "the period turned at midnight");
+        assert_eq!(booked.month_start, "2026-02-01", "the period turned at {reset_time} s past midnight");
+        assert!(booked.month_rx < booked.total_rx, "bytes fell on both sides of the reset");
         assert!(booked.day_rx > 0 && booked.total_rx > booked.day_rx, "bytes fell on both sides of midnight");
+    }
+
+    /// A booking whose batch is rolled back is booked again at the break that
+    /// follows; otherwise the bytes up to it would be lost with the old span.
+    #[test]
+    fn a_booking_rolled_back_with_its_batch_is_booked_again() {
+        let app = app();
+        let (id, _held) = connect(&app);
+        let mut session = Session::default();
+        send(&app, id, &mut session, 0, &report_json("boot-a", 1_000, 0)).unwrap();
+        app.db.execute_for_test(
+            "CREATE TRIGGER fail BEFORE INSERT ON metric BEGIN SELECT RAISE(ROLLBACK, 'disk full'); END",
+        );
+        // The minute turns: the reading is booked, then the history row fails
+        // and takes the batch with it.
+        assert!(send(&app, id, &mut session, 60, &report_json("boot-a", 5_000, 0)).is_err());
+        app.db.execute_for_test("DROP TRIGGER fail");
+        send(&app, id, &mut session, 70, &report_json("boot-b", 100, 0)).unwrap();
+        assert_eq!(total_rx(&app, id), 4_000);
     }
 
     #[test]
@@ -1556,6 +1876,7 @@ mod tests {
                 arrival: at(secs),
                 booted: None,
                 booked: false,
+                reset: i64::MAX,
             };
             file(&app, id, reading(rx, 0)).unwrap();
             file(&app, id, reading(rx + 700, 5)).unwrap();
@@ -1577,7 +1898,7 @@ mod tests {
         let hostname = || app.db.node(id).unwrap().unwrap().hostname;
         let cpu =
             |value: f64| json!({"jsonrpc": "2.0", "method": "report", "params": {"cpu": value}}).to_string();
-        let live_cpu = || app.agents.read().unwrap()[&id].metrics["cpu"].clone();
+        let live_cpu = || app.agents.read().unwrap()[&id].metrics_json()["cpu"].clone();
         dispatch(&app, id, "ip", &cpu(1.0), &mut session, at_ms(10_000)).unwrap();
         dispatch(&app, id, "ip", &cpu(2.0), &mut session, at_ms(10_300)).unwrap();
         assert_eq!(live_cpu(), 1.0, "a report 300 ms after the last is dropped");
@@ -1837,6 +2158,100 @@ mod tests {
         connect(2);
         assert!(release(&app, id, 1).is_none(), "a stale session must release nothing");
         assert!(live(), "the reconnected agent stays online and keeps receiving probe pushes");
+    }
+
+    #[test]
+    fn a_report_leaves_out_what_its_connection_already_carried() {
+        let app = app();
+        let (id, _held) = connect(&app);
+        let mut session = Session::default();
+        let report = |params: serde_json::Value| json!({"method": "report", "params": params}).to_string();
+        let live = || app.agents.read().unwrap()[&id].metrics_json();
+        let whole = json!({"boot_id": "b1", "iface": "eth0", "mem_total": 1_000, "swap_total": 0,
+                           "disk_total": 5_000, "cpu": 1.0, "net_rx_total": 10, "net_tx_total": 10});
+        dispatch(&app, id, "ip", &report(whole), &mut session, at_ms(0)).unwrap();
+        // Dropped for its spacing, yet the agent will not send this disk total again.
+        let resized = json!({"disk_total": 6_000, "cpu": 2.0, "net_rx_total": 20, "net_tx_total": 20});
+        dispatch(&app, id, "ip", &report(resized), &mut session, at_ms(300)).unwrap();
+        let sparse = json!({"cpu": 3.0, "net_rx_total": 30, "net_tx_total": 30});
+        dispatch(&app, id, "ip", &report(sparse.clone()), &mut session, at_ms(1_000)).unwrap();
+        let m = live();
+        assert_eq!(
+            (m["cpu"].clone(), m["boot_id"].clone(), m["iface"].clone()),
+            (json!(3.0), json!("b1"), json!("eth0"))
+        );
+        assert_eq!(m["disk_total"], 6_000, "the value the dropped report carried");
+        assert_eq!(m["swap_total"], 0);
+
+        // Another connection fills from nothing it has not itself carried.
+        dispatch(&app, id, "ip", &report(sparse), &mut Session::default(), at_ms(2_000)).unwrap();
+        assert!(live().get("boot_id").is_none());
+    }
+
+    #[test]
+    fn an_iface_other_than_text_is_taken_as_left_out() {
+        let app = app();
+        let (id, _held) = connect(&app);
+        let mut session = Session::default();
+        let report = |params: serde_json::Value| json!({"method": "report", "params": params}).to_string();
+        let live = || app.agents.read().unwrap()[&id].metrics_json();
+        let first =
+            json!({"boot_id": "b0", "iface": "eth0", "cpu": 1.0, "net_rx_total": 10, "net_tx_total": 10});
+        dispatch(&app, id, "ip", &report(first), &mut session, at_ms(0)).unwrap();
+        let odd = [
+            json!(7),
+            json!({"name": "eth1"}),
+            json!(["eth1"]),
+            json!(true),
+            json!(null),
+            json!("e".repeat(IFACE_MAX + 1)),
+        ];
+        for (i, iface) in (1u64..).zip(odd) {
+            let epoch = format!("b{i}");
+            let next = json!({"boot_id": epoch, "iface": iface, "cpu": 2.0, "net_rx_total": 20,
+                              "net_tx_total": 20});
+            dispatch(&app, id, "ip", &report(next), &mut session, at_ms(1_000 * i)).unwrap();
+            let m = live();
+            assert_eq!(
+                (m["cpu"].clone(), m["boot_id"].clone(), m["iface"].clone()),
+                (json!(2.0), json!(epoch), json!("eth0")),
+                "{iface}: the report is kept, and the interface list held from before"
+            );
+        }
+
+        // A report refused over another field still records its new epoch.
+        let refused = json!({"boot_id": "b9", "iface": {"name": "eth1"}, "cpu": null});
+        assert!(dispatch(&app, id, "ip", &report(refused), &mut session, at_ms(9_000)).is_err());
+        let sparse = json!({"cpu": 3.0, "net_rx_total": 30, "net_tx_total": 30});
+        dispatch(&app, id, "ip", &report(sparse), &mut session, at_ms(10_000)).unwrap();
+        let m = live();
+        assert_eq!((m["boot_id"].clone(), m["iface"].clone()), (json!("b9"), json!("eth0")));
+    }
+
+    /// `STICKY` is what the hub offers the agent to leave out, and each field
+    /// offered has to be filled back in.
+    #[test]
+    fn every_field_offered_as_sticky_is_filled_back_in() {
+        let whole: Report = serde_json::from_value(json!({"boot_id": "b", "iface": "eth0", "mem_total": 1,
+                                                          "swap_total": 2, "disk_total": 3, "cpu": 4.0}))
+        .unwrap();
+        let mut held = Report::default();
+        whole.clone().fill_sticky(&mut held);
+        for key in STICKY {
+            let mut sparse = json!(&whole);
+            sparse.as_object_mut().unwrap().remove(key);
+            let mut sparse: Report = serde_json::from_value(sparse).unwrap();
+            sparse.fill_sticky(&mut held);
+            assert_eq!(sparse, whole, "{key}");
+        }
+        // A report refused over another field still records every sticky one.
+        let mut refused = json!(&whole);
+        refused["cpu"] = serde_json::Value::Null;
+        let refused = refused.to_string();
+        assert!(Report::parse(&refused).is_err());
+        let mut from_refused = Report::default();
+        Report::sticky_of(&refused).unwrap().fill_sticky(&mut from_refused);
+        assert_eq!(from_refused, held);
     }
 
     #[test]

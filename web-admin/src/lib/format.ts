@@ -1,18 +1,19 @@
 const UNITS = ["B", "KB", "MB", "GB", "TB", "PB"]
 
-const unitOf = (n: number) => Math.min(Math.floor(Math.log(n) / Math.log(1024)), UNITS.length - 1)
+const unitOf = (n: number, base: number) => Math.min(Math.floor(Math.log(n) / Math.log(base)), UNITS.length - 1)
 
 /**
  * 1024-based, as VPS dashboards and `df` report bytes, but labelled MB/GB the way
- * `df -h` and hosting plans write them. Three significant digits by default. Kept
- * in step with the theme's copy of this file.
+ * `df -h` and hosting plans write them. Three significant digits by default.
+ * `base` 1000 writes a node's traffic the way a provider counting in thousands
+ * does (its `traffic_base`). Kept in step with the theme's copy of this file.
  */
-export function bytes(n: number, digits?: number): string {
+export function bytes(n: number, digits?: number, base = 1024): string {
   // `< 1` rather than `< 0`: a fraction of a byte puts `unitOf` at -1 and prints
   // "512 undefined".
   if (!n || n < 1) return "0 B"
-  const i = unitOf(n)
-  const v = n / 1024 ** i
+  const i = unitOf(n, base)
+  const v = n / base ** i
   return `${v.toFixed(i === 0 ? 0 : (digits ?? (v >= 100 ? 0 : v >= 10 ? 1 : 2)))} ${UNITS[i]}`
 }
 
@@ -55,6 +56,79 @@ export function money(amount: number, currency: string): string {
     // unchecked when written through the API.
     return `${currency} ${amount.toFixed(2)}`.trim()
   }
+}
+
+/** An offset in seconds as the hub writes it: UTC+08:00, UTC-03:30. */
+export function utcOffset(seconds: number): string {
+  const m = Math.round(Math.abs(seconds) / 60)
+  return `UTC${seconds < 0 ? "-" : "+"}${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`
+}
+
+/** This browser's offset now, in seconds east of UTC, as the hub reports its own. */
+export const browserOffset = () => -new Date().getTimezoneOffset() * 60
+
+/** This browser's IANA zone, or "" where it does not say. */
+export const browserZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone ?? ""
+
+/**
+ * The name in `zones`, the hub's list, for the zone the browser calls `zone`. Chrome reports ICU's
+ * names (Asia/Calcutta for Asia/Kolkata), which the hub's tzdata may not hold; the browser's own
+ * reading of each listed name finds the one it means. A zone the list lacks keeps its name, for the
+ * hub to check.
+ */
+export function hubZoneName(zone: string, zones: string[]): string {
+  if (!zone || zones.includes(zone)) return zone
+  const read = (z: string) => {
+    try {
+      return new Intl.DateTimeFormat("en-US", { timeZone: z }).resolvedOptions().timeZone
+    } catch {
+      return undefined
+    }
+  }
+  const meant = read(zone)
+  return (meant && zones.find((z) => read(z) === meant)) || zone
+}
+
+/** The IANA zones the browser knows; an older browser without the list offers none. */
+export function zoneNames(): string[] {
+  try {
+    return Intl.supportedValuesOf("timeZone")
+  } catch {
+    return []
+  }
+}
+
+// One formatter per zone, kept, and null for a name the browser does not know:
+// building one is most of the cost, about 0.1 ms each, so building them afresh
+// would take 26-44 ms per opening for 418 zones against 3 ms reusing them
+// (node, 2026-11-29). Each call still reads the offset at that moment.
+const OFFSET_FORMATS = new Map<string, Intl.DateTimeFormat | null>()
+
+/** A zone's offset now, as `utcOffset` writes it; undefined for a name the browser does not know. */
+export function zoneOffset(zone: string): string | undefined {
+  let format = OFFSET_FORMATS.get(zone)
+  if (format === undefined) {
+    try {
+      format = new Intl.DateTimeFormat("en-US", { timeZone: zone, timeZoneName: "longOffset" })
+    } catch {
+      format = null
+    }
+    OFFSET_FORMATS.set(zone, format)
+  }
+  if (!format) return undefined
+  const name = format
+    .formatToParts(new Date())
+    .find((p) => p.type === "timeZoneName")?.value
+  // "GMT+08:00", or a bare "GMT" at zero.
+  return name?.replace(/^GMT$/, "GMT+00:00").replace("GMT", "UTC")
+}
+
+/** Seconds from midnight as HH:MM:SS, and back; an empty or malformed box is midnight. */
+export const clockTime = (seconds: number) =>
+  [seconds / 3600, (seconds % 3600) / 60, seconds % 60].map((n) => String(Math.floor(n)).padStart(2, "0")).join(":")
+export function clockSeconds(text: string): number {
+  const [h = 0, m = 0, s = 0] = text.split(":").map(Number)
+  return [h, m, s].every(Number.isInteger) ? h * 3600 + m * 60 + s : 0
 }
 
 // The hub stores these lengths under a name and any other as `<n>m`.

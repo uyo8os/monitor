@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{header, HeaderMap, StatusCode, Uri};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Redirect, Response};
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
@@ -17,13 +18,35 @@ use crate::api::answer;
 use crate::auth::random_token;
 use crate::{App, Shared};
 
+// A release build takes `assets/` from the tables `build.rs` writes instead,
+// compressed ahead of time; see [`packed`].
 #[derive(RustEmbed)]
 #[folder = "web-admin/dist"]
+#[cfg_attr(packed_assets, exclude = "assets/*")]
 struct AdminAssets;
 
 #[derive(RustEmbed)]
 #[folder = "target/theme/dist"]
+#[cfg_attr(packed_assets, exclude = "assets/*")]
 struct DefaultThemeAssets;
+
+/// One file under a built frontend's `assets/`, as `build.rs` embeds it.
+// A debug build's tables are empty, and a release build has a `Plain` entry
+// only when some asset does not compress, so either variant may go unused.
+#[allow(dead_code)]
+enum Body {
+    /// Stored as it is: gzip did not make it smaller.
+    Plain(&'static [u8]),
+    /// Brotli at quality 11 and gzip at level 9, each checked at build time to
+    /// expand to the original.
+    Packed { br: &'static [u8], gzip: &'static [u8] },
+}
+
+/// `ADMIN` and `THEME`: (path below the dist directory, body), sorted by path.
+mod packed {
+    use super::Body;
+    include!(concat!(env!("OUT_DIR"), "/packed.rs"));
+}
 
 /// The built-in theme's thumbnail, which sits beside `theme.json` rather than
 /// inside `dist/` and so is not among the assets above. The file is optional in
@@ -63,14 +86,22 @@ pub struct Theme {
 
 pub async fn serve(State(app): State<Shared>, headers: HeaderMap, uri: Uri) -> Response {
     let known = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok());
-    respond(&app, uri.path().trim_start_matches('/'), uri.query(), known, &|html| stamp_icons(&app, html))
+    let path = uri.path().trim_start_matches('/');
+    respond(&app, path, uri.query(), known, &headers, &|html| stamp_icons(&app, html))
 }
 
 /// What `serve` answers for `path`. `shell` rewrites the HTML shell on its way
 /// out; [`stamp_icons`] resolves each icon through here with the shell left
 /// as it is, which also keeps an icon a theme lacks, answered with the shell,
 /// from recursing.
-fn respond(app: &App, path: &str, query: Option<&str>, known: Option<&str>, shell: Shell) -> Response {
+fn respond(
+    app: &App,
+    path: &str,
+    query: Option<&str>,
+    known: Option<&str>,
+    accept: &HeaderMap,
+    shell: Shell,
+) -> Response {
     if is_api_path(path) {
         return answer(StatusCode::NOT_FOUND, format!("没有这个接口：/{path}"));
     }
@@ -97,6 +128,7 @@ fn respond(app: &App, path: &str, query: Option<&str>, known: Option<&str>, shel
             path,
             "面板没有构建，在 web-admin/ 下运行 npm run build",
             known,
+            (packed::ADMIN, accept),
             shell,
         );
     }
@@ -107,7 +139,13 @@ fn respond(app: &App, path: &str, query: Option<&str>, known: Option<&str>, shel
             return response;
         }
     }
-    embedded::<DefaultThemeAssets>(path, "默认主题缺失，运行 scripts/theme.sh", known, shell)
+    embedded::<DefaultThemeAssets>(
+        path,
+        "默认主题缺失，运行 scripts/theme.sh",
+        known,
+        (packed::THEME, accept),
+        shell,
+    )
 }
 
 /// Names each icon in an HTML shell after the bytes served for it -- the ETag,
@@ -127,7 +165,7 @@ fn stamp_icons(app: &App, html: Vec<u8>) -> Vec<u8> {
         if !text.contains(&quoted) {
             continue;
         }
-        let served = respond(app, path, None, None, &|html| html);
+        let served = respond(app, path, None, None, &HeaderMap::new(), &|html| html);
         let Some(etag) = served.headers().get(header::ETAG).and_then(|v| v.to_str().ok()) else { continue };
         text = text
             .replace(&quoted, &format!("\"/{path}?v={}\"", etag.trim_matches('"').get(..8).unwrap_or(etag)));
@@ -219,8 +257,17 @@ fn page(path: &str, data: Vec<u8>, known: Option<&str>, shell: Shell) -> Respons
     asset(path, if path == "index.html" { shell(data) } else { data }, known)
 }
 
-fn embedded<T: RustEmbed>(requested: &str, remedy: &str, known: Option<&str>, shell: Shell) -> Response {
+fn embedded<T: RustEmbed>(
+    requested: &str,
+    remedy: &str,
+    known: Option<&str>,
+    (table, accept): (&[(&str, Body)], &HeaderMap),
+    shell: Shell,
+) -> Response {
     let path = if requested.is_empty() { "index.html" } else { requested };
+    if let Some(response) = packed(table, path, accept) {
+        return response;
+    }
     if let Some(file) = T::get(path) {
         return page(path, file.data.into_owned(), known, shell);
     }
@@ -233,14 +280,46 @@ fn embedded<T: RustEmbed>(requested: &str, remedy: &str, known: Option<&str>, sh
     }
 }
 
+/// A file of `table` in the first encoding the request accepts of brotli and
+/// gzip, or expanded from the gzip copy for a client accepting neither. No
+/// compression happens per request, which would cost a first visit about 44 ms
+/// of CPU for the five files a page loads; brotli is a further 15% smaller.
+/// Browsers offer brotli over HTTPS only, so a hub reached by plain HTTP sends
+/// the gzip copy. Every answer varies on `Accept-Encoding`, which a cache in
+/// front must key on, the URL being the same for all three.
+fn packed(table: &[(&str, Body)], path: &str, accept: &HeaderMap) -> Option<Response> {
+    let index = table.binary_search_by_key(&path, |&(name, _)| name).ok()?;
+    let (data, coding) = match table[index].1 {
+        Body::Plain(data) => return Some(asset(path, Bytes::from_static(data), None)),
+        Body::Packed { br, .. } if crate::api::accepts(accept, "br") => (Bytes::from_static(br), Some("br")),
+        Body::Packed { gzip, .. } if crate::api::accepts(accept, "gzip") => {
+            (Bytes::from_static(gzip), Some("gzip"))
+        }
+        Body::Packed { gzip, .. } => {
+            let mut plain = Vec::new();
+            flate2::read::GzDecoder::new(gzip).read_to_end(&mut plain).ok()?;
+            (plain.into(), None)
+        }
+    };
+    let mut response = asset(path, data, None);
+    let headers = response.headers_mut();
+    if let Some(coding) = coding {
+        headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static(coding));
+    }
+    headers.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+    Some(response)
+}
+
 fn disk(root: &Path, requested: &str, known: Option<&str>, shell: Shell) -> Option<Response> {
     let path = if requested.is_empty() { "index.html" } else { requested };
     if let Some(data) = read_inside(root, path) {
         return Some(page(path, data, known, shell));
     }
-    // None rather than a 404: an external theme lacking the file defers to the
-    // built-in one, which issues the refusal.
-    if is_asset(path) {
+    // None rather than a 404 or the shell: an external theme lacking a hashed
+    // asset or an icon defers to the built-in one, which issues the asset's
+    // refusal and has an icon. The shell answering for an icon would leave the
+    // tab without one.
+    if is_asset(path) || ICON_PATHS.iter().any(|&(icon, _)| icon == path) {
         return None;
     }
     read_inside(root, "index.html").map(|data| page("index.html", data, known, shell))
@@ -257,7 +336,8 @@ fn disk(root: &Path, requested: &str, known: Option<&str>, shell: Shell) -> Opti
 /// shell, which invites a timed `s-maxage` at the CDN and makes a theme switch
 /// take a minute to appear. With one, revalidation costs a 304 and the switch
 /// lands on the next request.
-fn asset(path: &str, data: Vec<u8>, known: Option<&str>) -> Response {
+fn asset(path: &str, data: impl Into<Bytes>, known: Option<&str>) -> Response {
+    let data: Bytes = data.into();
     let mime = mime_guess::from_path(path).first_or_octet_stream();
     if is_asset(path) {
         let cache = "public, max-age=31536000, immutable";
@@ -644,6 +724,49 @@ pub fn remove(themes: &Path, short: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A build-time compressed asset goes out as brotli or gzip by what the
+    /// request offers, and expanded for a client offering neither; each answer
+    /// varies on `Accept-Encoding`.
+    #[test]
+    fn a_packed_asset_goes_out_in_an_encoding_the_request_accepts() {
+        use std::io::Write;
+        let raw = b"console.log('packed');".repeat(40);
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        gz.write_all(&raw).unwrap();
+        let gzip: &'static [u8] = Box::leak(gz.finish().unwrap().into_boxed_slice());
+        let table: &[(&str, Body)] = &[
+            ("assets/a.js", Body::Packed { br: b"brotli bytes", gzip }),
+            ("assets/b.png", Body::Plain(b"png bytes")),
+        ];
+        let ask = |offer: &str| {
+            let mut headers = HeaderMap::new();
+            if !offer.is_empty() {
+                headers.insert(header::ACCEPT_ENCODING, offer.parse().unwrap());
+            }
+            let response = packed(table, "assets/a.js", &headers).unwrap();
+            let coding =
+                response.headers().get(header::CONTENT_ENCODING).map(|v| v.to_str().unwrap().to_owned());
+            assert_eq!(response.headers()[header::VARY], "accept-encoding", "{offer}");
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "text/javascript", "{offer}");
+            let body = block_on(axum::body::to_bytes(response.into_body(), usize::MAX)).unwrap();
+            (coding, body.to_vec())
+        };
+        assert_eq!(ask("gzip, deflate, br, zstd"), (Some("br".into()), b"brotli bytes".to_vec()));
+        assert_eq!(ask("gzip, deflate"), (Some("gzip".into()), gzip.to_vec()));
+        assert_eq!(ask("br;q=0, x-gzip"), (Some("gzip".into()), gzip.to_vec()));
+        for offer in ["", "identity", "br;q=0, gzip;q=0", "*"] {
+            assert_eq!(ask(offer), (None, raw.clone()), "{offer}");
+        }
+
+        let plain = packed(table, "assets/b.png", &HeaderMap::new()).unwrap();
+        assert!(plain.headers().get(header::CONTENT_ENCODING).is_none());
+        assert!(packed(table, "assets/missing.js", &HeaderMap::new()).is_none());
+    }
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(future)
+    }
 
     #[test]
     fn theme_files_cannot_escape_their_dist_directory() {
@@ -1037,6 +1160,8 @@ mod tests {
             "image/svg+xml"
         );
         assert_eq!(site_icon(&url("webp", b"RIFF\0\0\0\0WEBPVP8 ")).unwrap().0, "image/webp");
+        assert_eq!(site_icon(&url("png", b"\xff\xd8\xff\xe0\0\x10JFIF")).unwrap().0, "image/jpeg");
+        assert_eq!(site_icon(&url("png", b"GIF89a\x01\0\x01\0")).unwrap().0, "image/gif");
 
         assert!(site_icon(&url("png", b"<html><script>")).is_err());
         assert!(site_icon("data:text/html;base64,PHN2Zz4=").is_err());
@@ -1070,6 +1195,95 @@ mod tests {
         // Only the icon that changed moves.
         let touch = |html: &str| html.split("apple-touch-icon.png").nth(1).unwrap().to_owned();
         assert_eq!(touch(&after), touch(&before));
+    }
+
+    /// A theme on disk answers the shell, its client routes and its own files,
+    /// with the shell's icons stamped as anywhere else; a hashed asset or an
+    /// icon it lacks comes from the built-in theme. A directory that cannot serve -- no
+    /// `dist/index.html`, or a theme or `dist` leading out of where it sits --
+    /// is neither listed nor served, so selecting it shows the built-in theme.
+    #[test]
+    fn an_external_theme_is_served_from_disk_and_defers_what_it_lacks() {
+        let tmp = crate::TempDir::new("external-theme");
+        let base = tmp.0.join("themes");
+        let put = |path: &str, data: &[u8]| {
+            let path = tmp.0.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, data).unwrap();
+        };
+        let manifest_json = |short: &str| {
+            format!(
+                r#"{{"name":"{short}","short":"{short}","description":"","version":"1","author":"a","url":""}}"#
+            )
+        };
+        put("themes/aurora/theme.json", manifest_json("aurora").as_bytes());
+        put(
+            "themes/aurora/dist/index.html",
+            br#"<html>aurora<link rel="icon" href="/favicon.svg" /><link rel="apple-touch-icon" href="/apple-touch-icon.png" /></html>"#,
+        );
+        put("themes/aurora/dist/assets/app-1.js", br#"icon("/favicon.svg")"#);
+        put("themes/aurora/dist/apple-touch-icon.png", b"aurora's own icon");
+        put("themes/broken/theme.json", manifest_json("broken").as_bytes());
+        put("themes/broken/dist/assets/app-1.js", b"broken");
+        put("outside/escape/theme.json", manifest_json("escape").as_bytes());
+        put("outside/escape/dist/index.html", b"<html>escape</html>");
+        put("outside/escape/dist/assets/app-1.js", b"escape");
+        put("themes/inner/theme.json", manifest_json("inner").as_bytes());
+        put("outside/dist/index.html", b"<html>inner</html>");
+        put("outside/dist/assets/app-1.js", b"inner");
+        std::os::unix::fs::symlink(tmp.0.join("outside/escape"), base.join("escape")).unwrap();
+        std::os::unix::fs::symlink(tmp.0.join("outside/dist"), base.join("inner/dist")).unwrap();
+
+        let mut app = App::for_test(crate::db::Db::open(":memory:").unwrap());
+        app.themes = base;
+        let app = std::sync::Arc::new(app);
+        let get = |path: &str| {
+            let response = block_on(serve(State(app.clone()), HeaderMap::new(), path.parse().unwrap()));
+            let status = response.status();
+            let etag = response
+                .headers()
+                .get(header::ETAG)
+                .map(|v| v.to_str().unwrap().trim_matches('"').to_owned());
+            let body = block_on(axum::body::to_bytes(response.into_body(), usize::MAX)).unwrap();
+            (status, String::from_utf8_lossy(&body).into_owned(), body.to_vec(), etag)
+        };
+        let stamp = |path: &str| format!("/{path}?v={}", &get(&format!("/{path}")).3.unwrap()[..8]);
+        let built_in = get("/").1;
+        let built_in_icon = get("/favicon.svg");
+        // A release build serves the built-in assets from the packed table.
+        let fallback = packed::THEME
+            .iter()
+            .map(|(name, _)| name.to_string())
+            .chain(DefaultThemeAssets::iter().map(String::from))
+            .find(|name| is_asset(name))
+            .map(|name| format!("/{name}"))
+            .expect("the built-in theme ships assets");
+        let file = get(&fallback).2;
+
+        app.db.set("theme", "aurora").unwrap();
+        assert_eq!(get("/apple-touch-icon.png").1, "aurora's own icon");
+        assert_eq!(get("/favicon.svg").2, built_in_icon.2, "an icon the theme lacks is the built-in one");
+        for route in ["/", "/node/7"] {
+            let (status, shell, ..) = get(route);
+            assert_eq!(status, StatusCode::OK);
+            assert!(shell.starts_with("<html>aurora"), "{route}: {shell}");
+            for icon in ["favicon.svg", "apple-touch-icon.png"] {
+                assert!(shell.contains(&format!(r#"href="{}""#, stamp(icon))), "{route}: {shell}");
+            }
+        }
+        // Only the shell is rewritten.
+        assert_eq!(get("/assets/app-1.js").1, r#"icon("/favicon.svg")"#);
+        assert!(get(&fallback).2 == file, "{fallback} is not the built-in theme's copy");
+        assert_eq!(get("/assets/index-STALE.js").0, StatusCode::NOT_FOUND);
+
+        let listed: Vec<_> = themes(&app).unwrap().into_iter().map(|t| t.short).collect();
+        assert_eq!(listed, ["default", "aurora"]);
+        for unusable in ["broken", "escape", "inner"] {
+            app.db.set("theme", unusable).unwrap();
+            assert_eq!(get("/").1, built_in, "{unusable}");
+            assert_eq!(get("/assets/app-1.js").0, StatusCode::NOT_FOUND, "{unusable}");
+            assert!(themes(&app).unwrap()[0].selected, "{unusable}");
+        }
     }
 
     /// The two guards on a theme name, applied together by the settings page:

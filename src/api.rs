@@ -11,8 +11,8 @@ use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use chrono::{DateTime, Local, NaiveDate, Utc};
-use serde::Deserialize;
+use chrono::{DateTime, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tracing::{debug, info, warn};
 
@@ -21,6 +21,7 @@ use crate::auth::{
     authed, client_ip, current_session, hash_password, issue_session, issued_at, random_token, with_cookies,
 };
 use crate::db::{self, Db, LoadRule, LoadRuleNode, Node, NodePatch, PingTask, Traffic, TrafficPatch};
+use crate::zone::Zone;
 use crate::{agent_ws, App, FxSnapshot, Shared};
 
 // A fixed upstream prevents the refresh endpoint becoming a proxy for arbitrary URLs.
@@ -226,25 +227,26 @@ pub async fn plain_errors(response: Response) -> Response {
 /// raw kernel counters, which are a wire-protocol detail disclosing a machine's
 /// entire lifetime traffic, plus the four traffic figures `node_view` fills in.
 /// The panel additionally sees `iface`.
+/// In sorted order, the order [`MetricsView`] writes them in.
 pub(crate) const PUBLIC_METRICS: [&str; 18] = [
-    "uptime",
     "cpu",
+    "disk_total",
+    "disk_used",
     "load",
     "mem_total",
     "mem_used",
-    "swap_total",
-    "swap_used",
-    "disk_total",
-    "disk_used",
-    "net_rx",
-    "net_tx",
-    "tcp",
-    "udp",
-    "procs",
-    "total_rx",
-    "total_tx",
     "month_rx",
     "month_tx",
+    "net_rx",
+    "net_tx",
+    "procs",
+    "swap_total",
+    "swap_used",
+    "tcp",
+    "total_rx",
+    "total_tx",
+    "udp",
+    "uptime",
 ];
 
 /// The addresses the panel shows for a node, each with where it comes from: at
@@ -292,14 +294,150 @@ fn addresses<'a>(
 }
 
 /// One node as the UI consumes it: stored config, live metrics and the hub's
-/// accumulated traffic in a single object.
-fn node_view(
-    node: &Node,
-    current: Option<&Agent>,
-    traffic: &Traffic,
+/// accumulated traffic in a single object, serialized straight from what it
+/// borrows into the frame. Building a `Value` per node first, then serializing
+/// and freeing it, would cost 212,761 instructions per report against 162,356
+/// (callgrind, 100 nodes reporting each second, 8 visitors).
+///
+/// Fields are declared in sorted key order, the order a `json!` object emits
+/// them, so the frame keeps its bytes. Those marked to skip when `None` are the
+/// panel's: `node_view` fills them only for the full view, and the public one
+/// leaves them out entirely.
+#[derive(Serialize)]
+struct NodeView<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    addresses: Option<Vec<Address<'a>>>,
+    agent_version: &'a str,
+    arch: &'a str,
+    billing_cycle: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    billing_timezone: Option<&'a str>,
+    country: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    country_auto: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    country_pin: Option<&'a str>,
+    cpu_cores: i64,
+    cpu_name: &'a str,
+    currency: &'a str,
+    day_rx: i64,
+    day_tx: i64,
+    disk_total: i64,
+    expires_at: Option<&'a str>,
+    expires_in: Option<i64>,
+    group: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hostname: Option<&'a str>,
+    id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    interval: Option<Option<u64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ip: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ipv4: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ipv4_auto: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ipv4_pin: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ipv6: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ipv6_auto: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ipv6_pin: Option<&'a str>,
+    kernel: &'a str,
+    last_seen: i64,
+    last_seen_ago: Option<i64>,
+    mem_total: i64,
+    metrics: Option<MetricsView<'a>>,
+    month_rx: i64,
+    month_start: &'a str,
+    month_tx: i64,
+    month_used: i64,
+    name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notify: Option<bool>,
+    online: bool,
+    os: &'a str,
+    price: f64,
+    public: bool,
+    public_remark: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remark: Option<&'a str>,
+    sort: i64,
+    swap_total: i64,
+    total_rx: i64,
+    total_tx: i64,
+    traffic_base: u32,
+    traffic_limit: i64,
+    traffic_mode: &'a str,
+    traffic_reset_day: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    traffic_reset_time: Option<u32>,
+    virt: &'a str,
+}
+
+#[derive(Serialize)]
+struct Address<'a> {
+    address: &'a str,
+    source: &'a str,
+}
+
+/// A node's `metrics`: the latest report through the [`PUBLIC_METRICS`]
+/// allowlist, with the four traffic figures taken from the hub's own row, plus
+/// `iface` for the panel. An allowlist rather than a denylist, for the panel as
+/// well: the agent ships from its own repository, so a field added there would
+/// otherwise reach anonymous visitors the day it is released, and a node token
+/// in the wrong hands could fill the panel's frame with whatever it sends. No
+/// address, hostname or private note may ever reach a visitor.
+struct MetricsView<'a> {
+    report: &'a agent_ws::Report,
+    traffic: &'a Traffic,
     full: bool,
-    now: DateTime<Local>,
-) -> Value {
+}
+
+impl Serialize for MetricsView<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = s.serialize_map(None)?;
+        // `PUBLIC_METRICS` is in sorted order, and `iface` goes where it sorts.
+        let mut iface = self.full.then(|| self.report.iface()).flatten();
+        // The same figures as the top-level ones, from the same row, in the
+        // order of `INJECTED`; a key added there fails to compile here. Both
+        // official themes refuse a node's live view without them.
+        let traffic: [i64; agent_ws::INJECTED.len()] =
+            [self.traffic.total_rx, self.traffic.total_tx, self.traffic.month_rx, self.traffic.month_tx];
+        for key in PUBLIC_METRICS {
+            if let Some(value) = iface.filter(|_| "iface" < key) {
+                map.serialize_entry("iface", value)?;
+                iface = None;
+            }
+            let injected = agent_ws::INJECTED.iter().position(|k| *k == key).map(|i| traffic[i]);
+            if let Some(value) = injected {
+                map.serialize_entry(key, &value)?;
+            } else if key == "load" {
+                if let Some(load) = self.report.load() {
+                    map.serialize_entry(key, load)?;
+                }
+            } else if let Some(value) = self.report.figure(key) {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        if let Some(value) = iface {
+            map.serialize_entry("iface", value)?;
+        }
+        map.end()
+    }
+}
+
+fn node_view<'a>(
+    node: &'a Node,
+    current: Option<&'a Agent>,
+    traffic: &'a Traffic,
+    full: bool,
+    now: DateTime<Utc>,
+    hub: &Zone,
+) -> NodeView<'a> {
     // The three capacities arrive in every `Metrics`. The stored figure follows the
     // reports a minute at a time and as the session ends, so it lags a disk mounted
     // while the agent runs -- the agent re-reads its mount table every sample so
@@ -309,134 +447,139 @@ fn node_view(
     // same machine two different capacities. Offline, the stored figure is the last
     // one reported. No floor is applied: a host whose swap has just been disabled
     // reports zero and means it. A node connected but not yet reporting holds
-    // `Null`, where `get` returns nothing and the stored figure stands.
+    // no report, and the stored figure stands.
     let live = |key: &str, stored: i64| {
-        current.and_then(|a| a.metrics.get(key).and_then(serde_json::Value::as_i64)).unwrap_or(stored)
+        current.and_then(|a| a.metrics.as_ref()?.figure(key)?.as_i64()).unwrap_or(stored)
     };
     // The live entry while connected, the stored one afterwards. Zero means
     // connected but not yet reporting, which is not a timestamp, so it falls
     // back to the stored value and "offline since" survives the gap.
     let last_seen = current.map(|a| a.last_seen).filter(|t| *t > 0).unwrap_or(node.last_seen);
-    let mut view = json!({
-        "id": node.id,
-        "name": node.name,
-        // A country rather than an address: it indicates which region a node sits
-        // in, which is what a status page conveys, without locating it. The
-        // address it was derived from remains behind the panel.
-        "country": if node.country_pin.is_empty() { &node.country } else { &node.country_pin },
-        // Named by the operator for the status page to divide the list by, so
-        // public like the node's name. Empty is ungrouped.
-        "group": node.group,
-        // Written by the operator for visitors, unlike `remark` below.
-        "public_remark": node.public_remark,
-        "sort": node.sort,
-        "public": node.public,
-        "online": current.is_some(),
-        "last_seen": last_seen,
-        // Counted on the hub's clock, for the same reason as `expires_in`: a page
-        // subtracting `last_seen` from its own clock is off by as much as that
-        // clock is, and one eight hours fast shows a node that dropped a minute
-        // ago as offline for eight hours. Null for a node never seen.
-        "last_seen_ago": (last_seen > 0).then(|| (now.timestamp() - last_seen).max(0)),
-        "metrics": current.map(|a| a.metrics.clone()).unwrap_or(Value::Null),
-        "os": node.os,
-        "kernel": node.kernel,
-        "arch": node.arch,
-        "virt": node.virt,
-        "cpu_name": node.cpu_name,
-        "cpu_cores": node.cpu_cores,
-        "mem_total": live("mem_total", node.mem_total),
-        "swap_total": live("swap_total", node.swap_total),
-        "disk_total": live("disk_total", node.disk_total),
-        "agent_version": node.agent_version,
-        "price": node.price,
-        "currency": node.currency,
-        "billing_cycle": node.billing_cycle,
-        "expires_at": node.expires_at,
-        // Counted on the hub's calendar, the one renewal follows. A page counting
-        // on the visitor's clock would, with the hub on UTC and the visitor on
-        // UTC+8, show every online node expired for eight hours each cycle
-        // before the hub rolls its date forward.
-        "expires_in": node.expires_at.as_deref().and_then(|d| d.parse::<NaiveDate>().ok()).map(|d| (d - now.date_naive()).num_days()),
-        "traffic_limit": node.traffic_limit,
-        "traffic_mode": node.traffic_mode,
-        "traffic_reset_day": node.traffic_reset_day,
-        "total_rx": traffic.total_rx,
-        "total_tx": traffic.total_tx,
-        "month_rx": traffic.month_rx,
-        "month_tx": traffic.month_tx,
-        "month_used": traffic.month_used(&node.traffic_mode),
-        "month_start": traffic.month_start,
-        // Of the same nature as the month and lifetime figures beside it, which
-        // the public page already shows, so this one is public as well.
-        "day_rx": traffic.day_rx,
-        "day_tx": traffic.day_tx,
-    });
-    // An allowlist rather than a denylist, for the panel as well: the agent ships
-    // from its own repository, so a field added there would otherwise reach
-    // anonymous visitors the day it is released, and a node token in the wrong
-    // hands could fill the panel's frame with whatever it sends. No address,
-    // hostname or private note may ever reach a visitor.
-    if let Some(m) = view["metrics"].as_object_mut() {
-        m.retain(|k, _| PUBLIC_METRICS.contains(&k.as_str()) || (full && k == "iface"));
-        // The same figures as the top-level ones, from the same row. Both official
-        // themes refuse a node's live view without them.
-        for (key, value) in agent_ws::INJECTED.into_iter().zip([
-            traffic.total_rx,
-            traffic.total_tx,
-            traffic.month_rx,
-            traffic.month_tx,
-        ]) {
-            m.insert(key.into(), json!(value));
-        }
-    }
     // Address and private notes never leave the panel. The token is not here at
     // all: the panel reads it from `node_token` as it shows the install command.
-    if full {
-        let held = (node.ipv4.as_str(), node.ipv6.as_str());
-        let (pin4, pin6) = (node.ipv4_pin.as_str(), node.ipv6_pin.as_str());
-        let exits = [node.ip.as_str(), node.ip_other.as_str()];
-        let shown = addresses(exits, held, (pin4, pin6));
-        // What each family shows with its own pin cleared and the other's kept,
-        // for the edit form to offer as the fallback.
-        let auto = |pins, v6: bool| {
+    let private = |value: &'a str| full.then_some(value);
+    let held = (node.ipv4.as_str(), node.ipv6.as_str());
+    let (pin4, pin6) = (node.ipv4_pin.as_str(), node.ipv6_pin.as_str());
+    let exits = [node.ip.as_str(), node.ip_other.as_str()];
+    // What each family shows with its own pin cleared and the other's kept,
+    // for the edit form to offer as the fallback.
+    let auto = |pins, v6: bool| {
+        full.then(|| {
             addresses(exits, held, pins)
                 .into_iter()
                 .find(|(a, _)| a.contains(':') == v6)
                 .map_or("", |(a, _)| a)
-        };
-        view["hostname"] = json!(node.hostname);
-        view["ip"] = json!(node.ip);
-        view["ipv4"] = json!(node.ipv4);
-        view["ipv6"] = json!(node.ipv6);
-        view["ipv4_pin"] = json!(node.ipv4_pin);
-        view["ipv6_pin"] = json!(node.ipv6_pin);
-        view["addresses"] =
-            shown.iter().map(|(address, source)| json!({"address": address, "source": source})).collect();
-        view["ipv4_auto"] = json!(auto(("", pin6), false));
-        view["ipv6_auto"] = json!(auto((pin4, ""), true));
-        view["interval"] = json!(current.and_then(Agent::interval));
-        view["country_pin"] = json!(node.country_pin);
-        view["country_auto"] = json!(node.country);
-        view["remark"] = json!(node.remark);
-        view["notify"] = json!(node.notify);
+        })
+    };
+    NodeView {
+        addresses: full.then(|| {
+            addresses(exits, held, (pin4, pin6))
+                .into_iter()
+                .map(|(address, source)| Address { address, source })
+                .collect()
+        }),
+        agent_version: &node.agent_version,
+        arch: &node.arch,
+        billing_cycle: &node.billing_cycle,
+        billing_timezone: private(&node.billing_timezone),
+        // A country rather than an address: it indicates which region a node sits
+        // in, which is what a status page conveys, without locating it. The
+        // address it was derived from remains behind the panel.
+        country: if node.country_pin.is_empty() { &node.country } else { &node.country_pin },
+        country_auto: private(&node.country),
+        country_pin: private(&node.country_pin),
+        cpu_cores: node.cpu_cores,
+        cpu_name: &node.cpu_name,
+        currency: &node.currency,
+        // Of the same nature as the month and lifetime figures beside it, which
+        // the public page already shows, so these are public as well.
+        day_rx: traffic.day_rx,
+        day_tx: traffic.day_tx,
+        disk_total: live("disk_total", node.disk_total),
+        expires_at: node.expires_at.as_deref(),
+        // Counted on the node's billing calendar, the one renewal follows. A page
+        // counting on the visitor's clock would, with the provider on UTC and the
+        // visitor on UTC+8, show every online node expired for eight hours each
+        // cycle before the hub rolls its date forward.
+        expires_in: node
+            .expires_at
+            .as_deref()
+            .and_then(|d| d.parse::<NaiveDate>().ok())
+            .map(|d| (d - Zone::billing(&node.billing_timezone, hub).date(now)).num_days()),
+        // Named by the operator for the status page to divide the list by, so
+        // public like the node's name. Empty is ungrouped.
+        group: &node.group,
+        hostname: private(&node.hostname),
+        id: node.id,
+        interval: full.then(|| current.and_then(Agent::interval)),
+        ip: private(&node.ip),
+        ipv4: private(&node.ipv4),
+        ipv4_auto: auto(("", pin6), false),
+        ipv4_pin: private(&node.ipv4_pin),
+        ipv6: private(&node.ipv6),
+        ipv6_auto: auto((pin4, ""), true),
+        ipv6_pin: private(&node.ipv6_pin),
+        kernel: &node.kernel,
+        last_seen,
+        // Counted on the hub's clock, for the same reason as `expires_in`: a page
+        // subtracting `last_seen` from its own clock is off by as much as that
+        // clock is, and one eight hours fast shows a node that dropped a minute
+        // ago as offline for eight hours. Null for a node never seen.
+        last_seen_ago: (last_seen > 0).then(|| (now.timestamp() - last_seen).max(0)),
+        mem_total: live("mem_total", node.mem_total),
+        metrics: current.and_then(|a| a.metrics.as_ref()).map(|report| MetricsView { report, traffic, full }),
+        month_rx: traffic.month_rx,
+        month_start: &traffic.month_start,
+        month_tx: traffic.month_tx,
+        month_used: traffic.month_used(&node.traffic_mode),
+        name: &node.name,
+        notify: full.then_some(node.notify),
+        online: current.is_some(),
+        os: &node.os,
+        price: node.price,
+        public: node.public,
+        // Written by the operator for visitors, unlike `remark`.
+        public_remark: &node.public_remark,
+        remark: private(&node.remark),
+        sort: node.sort,
+        swap_total: live("swap_total", node.swap_total),
+        total_rx: traffic.total_rx,
+        total_tx: traffic.total_tx,
+        // How the provider counts a GB, which this node's traffic is written
+        // out in so the figures match its dashboard. Public: it describes the
+        // provider's arithmetic, not the machine.
+        traffic_base: node.traffic_base,
+        traffic_limit: node.traffic_limit,
+        traffic_mode: &node.traffic_mode,
+        traffic_reset_day: node.traffic_reset_day,
+        traffic_reset_time: full.then_some(node.traffic_reset_time),
+        virt: &node.virt,
     }
-    view
 }
 
-fn visible_nodes(app: &App, full: bool) -> Result<Vec<Value>, anyhow::Error> {
-    // One traffic query and one lock for the whole list, since this is what every
-    // visitor to the public page loads.
+/// Runs `f` on the views of every node the audience may see. One traffic query
+/// and one read of the agents for the whole list, since this is what every
+/// visitor to the public page loads; the views borrow from both, so the read is
+/// held until `f` returns.
+fn with_visible_nodes<T>(
+    app: &App,
+    full: bool,
+    f: impl FnOnce(&[NodeView<'_>]) -> T,
+) -> Result<T, anyhow::Error> {
     let nodes = app.db.nodes()?;
     let traffic = app.db.all_traffic();
+    // Read before the agents' lock, as the two above are: a read of the
+    // database can wait on a batch commit.
+    let hub = app.db.hub_zone();
     let agents = app.agents.read().unwrap_or_else(|e| e.into_inner());
     let none = Traffic::default();
-    let now = Local::now();
-    Ok(nodes
+    let now = Utc::now();
+    let views: Vec<_> = nodes
         .iter()
         .filter(|n| full || n.public)
-        .map(|n| node_view(n, agents.get(&n.id), traffic.get(&n.id).unwrap_or(&none), full, now))
-        .collect())
+        .map(|n| node_view(n, agents.get(&n.id), traffic.get(&n.id).unwrap_or(&none), full, now, &hub))
+        .collect();
+    Ok(f(&views))
 }
 
 pub async fn nodes(State(app): State<Shared>, headers: HeaderMap) -> Response {
@@ -452,7 +595,7 @@ pub async fn nodes(State(app): State<Shared>, headers: HeaderMap) -> Response {
     // request deflates the whole list again, about 6 ms of CPU for a thousand
     // nodes, and this route answers anyone. Already encoded, the layer passes
     // it through without adding the Vary it adds to what it compresses.
-    if !full && accepts_gzip(&headers) {
+    if !full && accepts(&headers, "gzip") {
         return (
             [
                 (header::CONTENT_TYPE, "application/json"),
@@ -666,10 +809,18 @@ fn current<T>(app: &App, full: bool, read: impl FnOnce(&mut Frame) -> T) -> T {
     // resulting negative reads as young, pinning the panel to a stale frame until
     // real time catches up.
     if !(0..SNAPSHOT_TTL_MS).contains(&now.saturating_sub(frame.at)) {
-        let nodes = visible_nodes(app, full).unwrap_or_default();
         // `admin` is included so the panel's first fetch and its stream share one
-        // cached frame.
-        let json = json!({"nodes": nodes, "admin": full}).to_string().into();
+        // cached frame. The fields are declared in sorted key order, as a `json!`
+        // object emits them, so the frame's bytes match what that would build.
+        #[derive(serde::Serialize)]
+        struct Snapshot<'a, 'b> {
+            admin: bool,
+            nodes: &'a [NodeView<'b>],
+        }
+        // Into a String, which cannot fail. A database error lists no nodes.
+        let build = |nodes: &[NodeView<'_>]| serde_json::to_string(&Snapshot { admin: full, nodes });
+        let json =
+            with_visible_nodes(app, full, build).unwrap_or_else(|_| build(&[])).unwrap_or_default().into();
         *frame = Frame { at: now, json, gzip: None };
     }
     read(frame)
@@ -679,22 +830,24 @@ fn live_snapshot(app: &App, full: bool) -> Utf8Bytes {
     current(app, full, |frame| frame.json.clone())
 }
 
-/// Whether `Accept-Encoding` lists gzip with a nonzero weight. A wildcard is
-/// not read as gzip: browsers name gzip itself, and any other request is still
-/// compressed by the compression layer.
-fn accepts_gzip(headers: &HeaderMap) -> bool {
+/// Whether `Accept-Encoding` lists `coding` with a nonzero weight (`x-gzip`
+/// counting as gzip). Weights are not otherwise compared: browsers give none.
+/// A wildcard is not read as either coding: browsers name both, and any other
+/// request is still compressed by the compression layer.
+pub(crate) fn accepts(headers: &HeaderMap, coding: &str) -> bool {
     headers
         .get_all(header::ACCEPT_ENCODING)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(','))
-        .any(|coding| {
-            let mut parts = coding.split(';').map(str::trim);
+        .any(|offered| {
+            let mut parts = offered.split(';').map(str::trim);
             let name = parts.next().unwrap_or_default();
             let weight = parts
                 .find_map(|p| p.strip_prefix("q=").or_else(|| p.strip_prefix("Q=")))
                 .map_or(1.0, |q| q.parse::<f32>().unwrap_or(0.0));
-            (name.eq_ignore_ascii_case("gzip") || name.eq_ignore_ascii_case("x-gzip")) && weight > 0.0
+            let gzip_alias = coding == "gzip" && name.eq_ignore_ascii_case("x-gzip");
+            (name.eq_ignore_ascii_case(coding) || gzip_alias) && weight > 0.0
         })
 }
 
@@ -952,6 +1105,10 @@ fn node_limits(reset_day: Option<u32>, price: Option<f64>, limit: Option<i64>) -
     None
 }
 
+fn base_error(base: Option<u32>) -> Option<&'static str> {
+    base.filter(|b| ![1000, 1024].contains(b)).map(|_| "流量计量只能是 1000 或 1024")
+}
+
 /// A theme shows the group as a tab label or a section title, so it is held to a
 /// length that fits one line on a 390 px phone.
 const MAX_GROUP: usize = 13;
@@ -1027,8 +1184,55 @@ fn patch_error(node: &mut NodePatch) -> Option<&'static str> {
         }
     }
     node_limits(node.traffic_reset_day, node.price, node.traffic_limit)
+        .or_else(|| base_error(node.traffic_base))
         .or_else(|| billing_error(node.currency.as_mut(), node.billing_cycle.as_mut()))
+        .or_else(|| reset_error(node.traffic_reset_time, node.billing_timezone.as_mut()))
         .or_else(|| pins(node))
+}
+
+/// Checks the reset time and the billing zone, trimmed, or names the one that
+/// cannot be stored.
+fn reset_error(time: Option<u32>, zone: Option<&mut String>) -> Option<&'static str> {
+    if time.is_some_and(|t| t >= 86_400) {
+        return Some("重置时刻要在 00:00:00 到 23:59:59 之间");
+    }
+    if let Some(name) = zone {
+        *name = name.trim().to_owned();
+        if Zone::parse(name).is_none() {
+            return Some(zone_refusal("商家时区要填 IANA 时区名，如 Asia/Shanghai；留空跟随 hub"));
+        }
+    }
+    None
+}
+
+/// Zone names stored in the settings or on nodes that the host's zoneinfo no
+/// longer holds -- tzdata removed, or a zone an update dropped -- each with
+/// what stored it: the hub (`None`) or a node's name. Dates then follow the
+/// fallback without an error, so startup logs them and the panel marks them.
+pub fn unresolved_zones(app: &App) -> Vec<(String, Option<String>)> {
+    let mut out: Vec<_> = app
+        .db
+        .get("timezone")
+        .filter(|name| Zone::parse(name).is_none())
+        .map(|name| (name, None))
+        .into_iter()
+        .collect();
+    for node in app.db.nodes().unwrap_or_default() {
+        if Zone::parse(&node.billing_timezone).is_none() {
+            out.push((node.billing_timezone, Some(node.name)));
+        }
+    }
+    out
+}
+
+/// Why a zone name was refused: the host when it has no zoneinfo to look any
+/// name up in, the name otherwise.
+fn zone_refusal(otherwise: &'static str) -> &'static str {
+    if Zone::missing_database() {
+        "这台机器没有时区数据，先装 tzdata 再设时区"
+    } else {
+        otherwise
+    }
 }
 
 /// Normalizes the values set by hand, or names the one that cannot stand. Each
@@ -1094,8 +1298,10 @@ pub async fn create_node(
     let Ok(Json(mut node)) = body else { return bad("节点数据格式不对") };
     if let Some(message) = name_error(&mut node.name)
         .or_else(|| node_limits(Some(node.traffic_reset_day), Some(node.price), Some(node.traffic_limit)))
+        .or_else(|| base_error(Some(node.traffic_base)))
         .or_else(|| group_error(&mut node.group))
         .or_else(|| billing_error(Some(&mut node.currency), Some(&mut node.billing_cycle)))
+        .or_else(|| reset_error(Some(node.traffic_reset_time), Some(&mut node.billing_timezone)))
     {
         return bad(message);
     }
@@ -1397,7 +1603,7 @@ pub async fn delete_node(_: Admin, State(app): State<Shared>, Path(id): Path<i64
     // order holds in `reset_token` below.
     app.agents.write().unwrap_or_else(|e| e.into_inner()).remove(&id);
     // Its held reading as well, which no node would book.
-    app.readings.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    crate::db::lock(&app.readings).remove(&id);
     invalidate_snapshot(&app);
     Json(json!({"ok": true})).into_response()
 }
@@ -1804,6 +2010,7 @@ const READABLE_SETTINGS: &[&str] = &[
     "favicon",
     "touch_icon",
     "origin_cdn_only",
+    "timezone",
 ];
 
 // ---- the database itself ----
@@ -1953,6 +2160,7 @@ pub async fn db_stats(_: Admin, State(app): State<Shared>) -> Response {
 /// outlives the download.
 pub async fn db_backup(_: Admin, State(app): State<Shared>) -> Response {
     let path = scratch_path(&app, "backup");
+    let stamp = app.db.hub_zone().local(Utc::now()).format("%Y%m%d-%H%M%S");
     // Off the runtime: this reads the entire database, through a connection of
     // its own, so the agents' writes continue meanwhile. Opened and unlinked on
     // the same thread: a client that disconnects during the copy drops this
@@ -1972,10 +2180,7 @@ pub async fn db_backup(_: Admin, State(app): State<Shared>) -> Response {
                 (header::CONTENT_LENGTH, size.to_string()),
                 // The entire credential store: no shared cache may retain a copy.
                 (header::CACHE_CONTROL, "no-store".to_owned()),
-                (
-                    header::CONTENT_DISPOSITION,
-                    format!("attachment; filename=\"monitor-{}.db\"", Local::now().format("%Y%m%d-%H%M%S")),
-                ),
+                (header::CONTENT_DISPOSITION, format!("attachment; filename=\"monitor-{stamp}.db\"")),
             ],
             axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(tokio::fs::File::from_std(file))),
         )
@@ -2588,6 +2793,13 @@ pub async fn settings(
     // both stored names.
     out.insert("register_key".into(), json!(app.db.get("register_key").unwrap_or_default()));
     out.insert("register_left".into(), json!(register_left(&app)));
+    // What an unset `timezone` follows, and the offset dates follow now, for
+    // the panel to set beside the browser's own.
+    out.insert("timezone_system".into(), json!(Zone::system_name()));
+    out.insert("timezone_offset".into(), json!(app.db.hub_zone().offset(Utc::now()).local_minus_utc()));
+    out.insert("timezones".into(), json!(Zone::names()));
+    let unresolved: Vec<String> = unresolved_zones(&app).into_iter().map(|(zone, _)| zone).collect();
+    out.insert("timezones_unresolved".into(), json!(unresolved));
     crate::notify::settings(&app, &mut out);
     Json(Value::Object(out))
 }
@@ -2632,6 +2844,12 @@ fn setting_error(app: &App, key: &str, value: &Value) -> Option<String> {
         "admin_password" => None,
         "origin_cdn_only" if !matches!(value, "" | "on" | "off") => {
             Some("源站只允许 CDN 访问：取值是 on 或 off".into())
+        }
+        // An unchanged value passes: the whole settings card is saved at once,
+        // and a stored zone the host has since lost would otherwise refuse every
+        // other field with it.
+        "timezone" if Zone::parse(value).is_none() && app.db.get("timezone").as_deref() != Some(value) => {
+            Some(zone_refusal("时区要填 IANA 时区名，如 Asia/Shanghai；留空跟随系统").into())
         }
         k if k.starts_with("notify_") => crate::notify::setting_error(k, value),
         k if READABLE_SETTINGS.contains(&k) || k == "github_client_secret" => None,
@@ -2683,6 +2901,14 @@ mod tests {
     // Sessions remain hashed; only node tokens are stored in the clear.
     use crate::auth::sha256;
     use crate::db::{Db, Span};
+    use chrono::Local;
+
+    /// Every visible node as a `Value`, for assertions on single fields.
+    fn visible_nodes(app: &App, full: bool) -> Result<Vec<Value>, anyhow::Error> {
+        with_visible_nodes(app, full, |views| {
+            views.iter().map(|v| serde_json::to_value(v).unwrap()).collect()
+        })
+    }
 
     /// What a browser on `https://monitor.example.com` sends with a panel write.
     fn panel_headers() -> HeaderMap {
@@ -3165,7 +3391,7 @@ mod tests {
     fn connect(app: &App, id: i64, metrics: Value) -> tokio::sync::mpsc::Receiver<()> {
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         let mut agent = crate::agent_ws::Agent::new(7, tx);
-        agent.metrics = metrics;
+        agent.metrics = (!metrics.is_null()).then(|| serde_json::from_value(metrics).unwrap());
         agent.last_seen = Utc::now().timestamp();
         app.agents.write().unwrap().insert(id, agent);
         rx
@@ -3184,6 +3410,20 @@ mod tests {
                 ..Default::default()
             })
             .unwrap()
+    }
+
+    /// A report carrying every figure the frame shows, `iface` and `load`
+    /// included, so that `metrics` is written in full; `cpu` is a fraction so
+    /// that a float is written as well as integers.
+    fn full_report() -> Value {
+        let mut report = json!({"boot_id": "b", "iface": "eth0", "load": [0.1, 0.2, 0.3], "net_rx_total": 1,
+                                "net_tx_total": 1, "cpu": 12.5});
+        for key in
+            PUBLIC_METRICS.iter().filter(|k| !agent_ws::INJECTED.contains(k) && !["load", "cpu"].contains(k))
+        {
+            report[key] = json!(1);
+        }
+        report
     }
 
     fn node(app: &App, name: &str, public: bool) -> i64 {
@@ -3473,6 +3713,22 @@ mod tests {
         for view in [&public[0], &admin[0]] {
             assert_eq!(view["metrics"]["total_rx"], view["total_rx"]);
             assert_eq!(view["metrics"]["month_tx"], view["month_tx"]);
+        }
+    }
+
+    /// The panel splits `iface` as text; anything else reaching it would break
+    /// the page.
+    #[test]
+    fn only_a_text_iface_reaches_the_panel() {
+        let app = app();
+        let id = node(&app, "open", true);
+        for iface in [json!(7), json!({"name": "eth1"}), json!(["eth1"]), json!(false), json!(null)] {
+            let mut report = full_report();
+            report["iface"] = iface.clone();
+            let _held = connect(&app, id, report);
+            let admin = visible_nodes(&app, true).unwrap();
+            assert!(admin[0]["metrics"].get("iface").is_none(), "{iface}");
+            assert_eq!(admin[0]["metrics"]["cpu"], 12.5, "{iface}: the rest of the report still goes out");
         }
     }
 
@@ -3863,6 +4119,11 @@ mod tests {
             json!({"name": "x", "billing_cycle": "0m"}),
             json!({"name": "x", "billing_cycle": "1201m"}),
             json!({"name": "x", "billing_cycle": "weekly"}),
+            json!({"name": "x", "traffic_reset_time": 86_400}),
+            json!({"name": "x", "billing_timezone": "UTC+8"}),
+            json!({"name": "x", "billing_timezone": "../zoneinfo/UTC"}),
+            json!({"name": "x", "traffic_base": 1023}),
+            json!({"name": "x", "traffic_base": 0}),
             json!({"name": "名".repeat(MAX_NAME + 1)}),
         ] {
             let created = create_node(
@@ -3898,6 +4159,15 @@ mod tests {
             Ok(Json(serde_json::from_value(longest).unwrap())),
         );
         assert_eq!(updated.await.status(), StatusCode::OK, "and on update");
+        let decimal = json!({"traffic_base": 1000});
+        let updated = update_node(
+            Admin,
+            axum::extract::State(app.clone()),
+            Path(id),
+            Ok(Json(serde_json::from_value(decimal).unwrap())),
+        );
+        assert_eq!(updated.await.status(), StatusCode::OK);
+        assert_eq!(app.db.node(id).unwrap().unwrap().traffic_base, 1000);
     }
 
     /// A length with a name is stored under it, so a theme built for hub 1.3.0
@@ -4022,15 +4292,109 @@ mod tests {
         assert!(nodes(State(app), signed_in).await.headers().get(header::CONTENT_ENCODING).is_none());
     }
 
+    /// The keys each audience receives, listed: a field added to `NodeView`
+    /// fails here until it is placed on one side or the other.
+    #[test]
+    fn each_view_carries_exactly_its_listed_fields() {
+        let mut sorted = PUBLIC_METRICS;
+        sorted.sort_unstable();
+        assert_eq!(sorted, PUBLIC_METRICS, "MetricsView writes them in this order");
+
+        let app = app();
+        let id = node(&app, "n", true);
+        let _held = connect(&app, id, full_report());
+        let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        let public = [
+            "agent_version",
+            "arch",
+            "billing_cycle",
+            "country",
+            "cpu_cores",
+            "cpu_name",
+            "currency",
+            "day_rx",
+            "day_tx",
+            "disk_total",
+            "expires_at",
+            "expires_in",
+            "group",
+            "id",
+            "kernel",
+            "last_seen",
+            "last_seen_ago",
+            "mem_total",
+            "metrics",
+            "month_rx",
+            "month_start",
+            "month_tx",
+            "month_used",
+            "name",
+            "online",
+            "os",
+            "price",
+            "public",
+            "public_remark",
+            "sort",
+            "swap_total",
+            "total_rx",
+            "total_tx",
+            "traffic_base",
+            "traffic_limit",
+            "traffic_mode",
+            "traffic_reset_day",
+            "virt",
+        ];
+        let panel = [
+            "addresses",
+            "billing_timezone",
+            "country_auto",
+            "country_pin",
+            "hostname",
+            "interval",
+            "ip",
+            "ipv4",
+            "ipv4_auto",
+            "ipv4_pin",
+            "ipv6",
+            "ipv6_auto",
+            "ipv6_pin",
+            "notify",
+            "remark",
+            "traffic_reset_time",
+        ];
+        let view = &visible_nodes(&app, false).unwrap()[0];
+        assert_eq!(keys(view), public);
+        assert_eq!(keys(&view["metrics"]), PUBLIC_METRICS);
+        let view = &visible_nodes(&app, true).unwrap()[0];
+        let mut full: Vec<&str> = public.iter().chain(&panel).copied().collect();
+        full.sort_unstable();
+        assert_eq!(keys(view), full);
+        let mut metrics = PUBLIC_METRICS.to_vec();
+        metrics.push("iface");
+        metrics.sort_unstable();
+        assert_eq!(keys(&view["metrics"]), metrics);
+    }
+
     #[test]
     fn the_shared_snapshot_keeps_the_two_audiences_apart() {
         let app = app();
         let open = node(&app, "open", true);
         node(&app, "hidden", false);
         app.db.save_facts(open, &json!({"hostname": "vps-1"}), "198.51.100.9", "").unwrap();
+        let _held = connect(&app, open, full_report());
 
         let public = live_snapshot(&app, false);
         let admin = live_snapshot(&app, true);
+        // Serialized from borrowed views, the frame must keep the bytes a `json!`
+        // object would write. The first assertion compares what it holds,
+        // audience flag and integer or float kind of each number included; the
+        // second its bytes: a `Value` sorts its keys at every level, so a frame
+        // that survives the round trip unchanged has them in that order.
+        for (frame, full) in [(public.as_str(), false), (admin.as_str(), true)] {
+            let parsed: Value = serde_json::from_str(frame).unwrap();
+            assert_eq!(parsed, json!({"nodes": visible_nodes(&app, full).unwrap(), "admin": full}));
+            assert_eq!(parsed.to_string(), frame);
+        }
         // Caching must never let one audience's payload reach the other.
         assert!(!public.as_str().contains("198.51.100.9"), "the public frame must carry no address");
         assert!(!public.as_str().contains("hidden"), "the public frame must carry no private node");
@@ -4379,6 +4743,32 @@ mod tests {
         let saved = save(json!({"public_page": "off", "retention_days": "7"})).await;
         assert_eq!(saved.status(), StatusCode::OK);
         assert_eq!(app.db.get("retention_days").as_deref(), Some("7"));
+
+        // A zone is an IANA name the host knows, or empty for its own.
+        assert_eq!(save(json!({"timezone": "Asia/shanghai"})).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(app.db.get("timezone"), None);
+        assert_eq!(save(json!({"timezone": "Asia/Kathmandu"})).await.status(), StatusCode::OK);
+        assert_eq!(app.db.hub_zone().offset(Utc::now()).local_minus_utc(), 5 * 3_600 + 45 * 60);
+        assert_eq!(save(json!({"timezone": ""})).await.status(), StatusCode::OK);
+        assert_eq!(app.db.hub_zone(), Zone::System);
+
+        // A zone stored earlier that the host no longer has: reported, and an
+        // unchanged copy of it does not hold back the rest of the card.
+        app.db.set("timezone", "Nowhere/Gone").unwrap();
+        let id = app.db.create_node(&Node { name: "n".into(), ..Default::default() }, "lost-zone").unwrap();
+        app.db.execute_for_test(&format!("UPDATE node SET billing_timezone='Atlantis/Lost' WHERE id={id}"));
+        assert_eq!(
+            unresolved_zones(&app),
+            [("Nowhere/Gone".to_owned(), None), ("Atlantis/Lost".to_owned(), Some("n".to_owned()))]
+        );
+        let saved = save(json!({"site_name": "改名", "timezone": "Nowhere/Gone"})).await;
+        assert_eq!(saved.status(), StatusCode::OK);
+        assert_eq!(app.db.get("site_name").as_deref(), Some("改名"));
+        assert_eq!(
+            save(json!({"timezone": "Nowhere/Else"})).await.status(),
+            StatusCode::BAD_REQUEST,
+            "a new one is checked"
+        );
     }
 
     /// A step of seconds back keeps a window open; a deadline hours ahead, left
